@@ -322,7 +322,10 @@ impl Inner {
     }
 
     fn has_active_track(&self, id: &str) -> bool {
-        self.status != Status::Idle && self.queue.current().is_some_and(|track| track.id() == id)
+        // The old audio session can report one last event after a checkpoint was restored
+        // on the same track. An explicitly paused idle queue must keep its saved position.
+        !(self.user_paused && self.status == Status::Idle)
+            && self.queue.current().is_some_and(|track| track.id() == id)
     }
 
     fn queue_event(&self) -> UiEvent {
@@ -1695,6 +1698,24 @@ mod tests {
             inner.radio = Some(Radio::new(RadioKind::Personal, 1, fetch, 400, vec![], inner.queue.tracks()));
         });
         controller
+    }
+
+    #[test]
+    fn restored_queue_ignores_late_events_for_the_same_track() {
+        let controller = radio_test_controller(Arc::new(|_| Ok(vec![])));
+        let mut saved = controller.queue_checkpoint().unwrap();
+        saved.position = 37.0;
+        let track_id = saved.tracks[saved.current].id();
+        controller.restore_checkpoint(saved, None).unwrap();
+
+        controller.shared.on_player_event(PlayerEvent::Position {
+            track_id: track_id.clone(), seconds: 90.0, duration: 100.0,
+        });
+        controller.shared.on_player_event(PlayerEvent::Playing { track_id: track_id.clone() });
+        controller.shared.on_player_event(PlayerEvent::Ended { track_id });
+
+        assert_eq!(controller.state().position, 37.0);
+        assert_eq!(controller.state().status, Status::Idle);
     }
 
     fn wait_for_radio(controller: &Controller, predicate: impl Fn(&Inner) -> bool) {
