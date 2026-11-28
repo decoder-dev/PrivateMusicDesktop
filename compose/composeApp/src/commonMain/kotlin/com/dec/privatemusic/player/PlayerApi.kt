@@ -13,6 +13,8 @@ interface PlayerApi {
     suspend fun setVolume(volume: Float)
     suspend fun jump(index: Int)
     suspend fun queueSnapshot(): QueueEvent
+    fun queueHistory(): List<QueueHistoryItem>
+    fun restoreQueue(id: String)
     suspend fun playNext(track: Track)
     suspend fun playLast(track: Track)
     suspend fun moveUpcoming(from: Int, to: Int)
@@ -25,6 +27,11 @@ interface PlayerApi {
     fun sleepTimer(): SleepTimer
     fun setSleepTimer(seconds: Long?, endOfTrack: Boolean)
     fun setVisualizer(on: Boolean)
+    fun audioPreferences(): AudioPreferences
+    fun setTransitions(prefetch: Boolean, gapless: Boolean, crossfadeSeconds: Double)
+    fun setNormalization(on: Boolean)
+    fun outputDevices(): List<String>
+    fun setOutputDevice(name: String?)
     suspend fun playRadio(source: JsonObject, tracks: List<Track>, index: Int, nextOffset: Int?)
     fun events(): Flow<String>
     fun close() {}
@@ -35,3 +42,5 @@ expect fun platformSignIn(session: Session)
 expect fun platformSignOut()
 expect fun platformSessionState(): SessionState
 expect fun platformCatalogApi(): CatalogApi
+internal expect val desktopOutputSelection: Boolean
+internal expect fun formatQueueHistoryDate(savedAt: Long): String

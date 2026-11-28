@@ -1,10 +1,15 @@
+mod playback_storage;
+#[cfg(test)]
+mod playback_tests;
+
+use playback_storage::{archive_queue, read_json, valid_output, write_json, AudioPreferences, SavedQueue};
 use pm_engine::app::{App, AppOptions, RadioSource};
 use pm_engine::audio::{output_devices, CpalSink, Sink};
 use pm_engine::queue::Repeat;
 use pm_engine::store::SecretStore;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 use pm_engine::store::MemoryStore;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", test)))]
 use pm_engine::store::KeyringStore;
 use pm_engine::vk::{Session, Track, VkClient};
 use serde::Deserialize;
@@ -20,6 +25,8 @@ struct Engine {
     events: Arc<Mutex<VecDeque<String>>>,
     output_device: Arc<Mutex<Option<String>>>,
     equalizer: Option<[f32; 10]>,
+    audio: AudioPreferences,
+    data_dir: PathBuf,
 }
 
 type Shared = Mutex<Engine>;
@@ -37,6 +44,8 @@ enum Command {
     Jump { index: usize },
     PlayerState,
     QueueSnapshot,
+    QueueHistory,
+    RestoreQueue { id: String },
     PlayNext { track: Track },
     PlayLast { track: Track },
     MoveUpcoming { from: usize, to: usize },
@@ -64,6 +73,9 @@ enum Command {
     SleepTimer,
     SetSleepTimer { seconds: Option<u64>, end_of_track: bool },
     SetVisualizer { on: bool },
+    AudioPreferences,
+    SetTransitions { prefetch: bool, gapless: bool, crossfade_seconds: f64 },
+    SetNormalization { on: bool },
     OutputDevices,
     SetOutputDevice { name: Option<String> },
 }
@@ -75,17 +87,18 @@ fn new_engine() -> Box<Shared> {
 fn new_engine_with_data_dir(data_dir: Option<PathBuf>) -> Box<Shared> {
     let events = Arc::new(Mutex::new(VecDeque::new()));
     let event_sink = events.clone();
-    let output_device = Arc::new(Mutex::new(None::<String>));
-    let device_for_sink = output_device.clone();
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", test)))]
     let store: Box<dyn SecretStore> = Box::new(KeyringStore::new("PrivateMusicDesktop"));
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     let store: Box<dyn SecretStore> = Box::<MemoryStore>::default();
     let data_dir = data_dir
         .or_else(|| std::env::var_os("PM_DATA_DIR").map(PathBuf::from))
         .or_else(|| std::env::var_os("APPDATA").map(|path| PathBuf::from(path).join("PrivateMusicDesktop")))
         .or_else(|| std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".local/share/private-music")))
         .unwrap_or_else(|| std::env::temp_dir().join("private-music"));
+    let audio = AudioPreferences::load(&data_dir.join("audio-preferences.json"));
+    let output_device = Arc::new(Mutex::new(audio.output_device.clone()));
+    let device_for_sink = output_device.clone();
     let app = App::new(
         VkClient::new().expect("built-in VK endpoint"),
         move || {
@@ -105,7 +118,81 @@ fn new_engine_with_data_dir(data_dir: Option<PathBuf>) -> Box<Shared> {
             ..AppOptions::default()
         },
     );
-    Box::new(Mutex::new(Engine { app, events, output_device, equalizer: None }))
+    let controller = app.controller();
+    controller.set_transitions(audio.prefetch, audio.prefetch && audio.gapless,
+        if audio.prefetch { audio.crossfade_seconds } else { 0.0 });
+    controller.set_normalization(audio.normalization);
+    Box::new(Mutex::new(Engine { app, events, output_device, equalizer: None, audio, data_dir }))
+}
+
+impl Engine {
+    fn queue_scope(&self) -> Option<String> {
+        match self.app.controller().session() {
+            None => Some("offline".to_owned()),
+            Some(session) => session.user_id.filter(|id| *id > 0).map(|id| format!("vk-{id}")),
+        }
+    }
+
+    fn history_path(&self, scope: &str) -> PathBuf {
+        self.data_dir.join(format!("queue-history-{scope}.json"))
+    }
+
+    fn queue_history(&self) -> Result<Vec<Value>, String> {
+        let Some(scope) = self.queue_scope() else { return Ok(Vec::new()) };
+        let entries: Vec<SavedQueue> = read_json(&self.history_path(&scope))
+            .map_err(|error| format!("Не удалось открыть историю очередей: {error}"))?;
+        Ok(entries.iter().filter_map(|entry| entry.summary(&scope)).take(10).collect())
+    }
+
+    fn restore_queue(&self, id: &str) -> Result<(), String> {
+        let scope = self.queue_scope().ok_or_else(|| "Профиль ещё не загружен.".to_owned())?;
+        let entries: Vec<SavedQueue> = read_json(&self.history_path(&scope))
+            .map_err(|error| format!("Не удалось открыть историю очередей: {error}"))?;
+        let entry = entries.into_iter().find(|entry| entry.id(&scope) == id)
+            .ok_or_else(|| "Эта очередь уже недоступна.".to_owned())?;
+        self.edit_queue(|| self.app.restore_queue_checkpoint(entry.checkpoint).map_err(|error| error.to_string()))
+    }
+
+    fn edit_queue(&self, edit: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let previous = self.queue_scope().and_then(|scope| {
+            self.app.controller().queue_checkpoint().map(|checkpoint| (scope, checkpoint))
+        });
+        edit()?;
+        if let Some((scope, checkpoint)) = previous {
+            if let Err(error) = archive_queue(&self.history_path(&scope), checkpoint) {
+                let event = json!({
+                    "type": "error",
+                    "message": format!("Не удалось сохранить историю очередей: {error}"),
+                });
+                self.events.lock().unwrap_or_else(|poison| poison.into_inner()).push_back(event.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn update_audio(&mut self, next: AudioPreferences) -> Result<(), String> {
+        if self.audio == next {
+            return Ok(());
+        }
+        write_json(&self.data_dir.join("audio-preferences.json"), &next)
+            .map_err(|error| format!("Не удалось сохранить настройки звука: {error}"))?;
+        let controller = self.app.controller();
+        if (self.audio.prefetch, self.audio.gapless, self.audio.crossfade_seconds)
+            != (next.prefetch, next.gapless, next.crossfade_seconds)
+        {
+            controller.set_transitions(next.prefetch, next.prefetch && next.gapless,
+                if next.prefetch { next.crossfade_seconds } else { 0.0 });
+        }
+        if self.audio.normalization != next.normalization {
+            controller.set_normalization(next.normalization);
+        }
+        if self.audio.output_device != next.output_device {
+            *self.output_device.lock().unwrap_or_else(|poison| poison.into_inner()) = next.output_device.clone();
+            controller.reopen_output();
+        }
+        self.audio = next;
+        Ok(())
+    }
 }
 
 fn command(engine: &mut Engine, raw: &str) -> String {
@@ -114,8 +201,13 @@ fn command(engine: &mut Engine, raw: &str) -> String {
         let app = &engine.app;
         let controller = app.controller();
         match command {
-            Command::PlayTracks { tracks, index } => controller.play_tracks(tracks, index),
-            Command::PlayRadio { source, tracks, index, next_offset } => app.play_radio_from(source, tracks, index, next_offset).map_err(|error| error.to_string())?,
+            Command::PlayTracks { tracks, index } => engine.edit_queue(|| {
+                controller.play_tracks(tracks, index);
+                Ok(())
+            })?,
+            Command::PlayRadio { source, tracks, index, next_offset } => engine.edit_queue(|| {
+                app.play_radio_from(source, tracks, index, next_offset).map_err(|error| error.to_string())
+            })?,
             Command::Toggle => controller.toggle(),
             Command::Next => controller.next(),
             Command::Previous => controller.previous(),
@@ -124,13 +216,27 @@ fn command(engine: &mut Engine, raw: &str) -> String {
             Command::Jump { index } => controller.jump(index),
             Command::PlayerState => return serde_json::to_value(controller.state()).map_err(|error| error.to_string()),
             Command::QueueSnapshot => return serde_json::to_value(controller.queue_snapshot()).map_err(|error| error.to_string()),
+            Command::QueueHistory => return engine.queue_history().map(Value::Array),
+            Command::RestoreQueue { id } => engine.restore_queue(&id)?,
             Command::PlayNext { track } => controller.play_next(track),
             Command::PlayLast { track } => controller.play_last(track),
-            Command::MoveUpcoming { from, to } => controller.move_upcoming(from, to),
-            Command::RemoveFromQueue { index } => controller.remove_from_queue(index),
-            Command::ClearUpcoming => controller.clear_upcoming(),
+            Command::MoveUpcoming { from, to } => engine.edit_queue(|| {
+                controller.move_upcoming(from, to);
+                Ok(())
+            })?,
+            Command::RemoveFromQueue { index } => engine.edit_queue(|| {
+                controller.remove_from_queue(index);
+                Ok(())
+            })?,
+            Command::ClearUpcoming => engine.edit_queue(|| {
+                controller.clear_upcoming();
+                Ok(())
+            })?,
             Command::SignIn { session } => app.sign_in(session),
-            Command::SignOut => app.sign_out(),
+            Command::SignOut => engine.edit_queue(|| {
+                app.sign_out();
+                Ok(())
+            })?,
             Command::SessionState => return serde_json::to_value(app.session_state()).map_err(|error| error.to_string()),
             Command::Library { offset, count } => return serde_json::to_value(app.library(offset, count).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::Search { query, offset, count } => return serde_json::to_value(app.search(&query, offset, count).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
@@ -159,10 +265,27 @@ fn command(engine: &mut Engine, raw: &str) -> String {
                 controller.set_sleep_timer(seconds, end_of_track).map_err(|error| error.to_string())?;
             }
             Command::SetVisualizer { on } => controller.set_visualizer(on),
-            Command::OutputDevices => return serde_json::to_value(output_devices()).map_err(|error| error.to_string()),
+            Command::AudioPreferences => return Ok(json!(engine.audio)),
+            Command::SetTransitions { prefetch, gapless, crossfade_seconds } => {
+                if !(0.0..=10.0).contains(&crossfade_seconds) {
+                    return Err("Допустимая длительность перехода: от 0 до 10 секунд.".to_owned());
+                }
+                engine.update_audio(AudioPreferences { prefetch, gapless, crossfade_seconds, ..engine.audio.clone() })?;
+            }
+            Command::SetNormalization { on } => {
+                engine.update_audio(AudioPreferences { normalization: on, ..engine.audio.clone() })?;
+            }
+            Command::OutputDevices => {
+                return Ok(json!(if cfg!(target_os = "android") { Vec::new() } else { output_devices() }));
+            }
             Command::SetOutputDevice { name } => {
-                *engine.output_device.lock().unwrap_or_else(|poison| poison.into_inner()) = name;
-                controller.reopen_output();
+                if cfg!(target_os = "android") {
+                    return Err("На Android выводом звука управляет система.".to_owned());
+                }
+                if name.as_ref().is_some_and(|name| !valid_output(name) || !output_devices().contains(name)) {
+                    return Err("Аудиоустройство недоступно. Обновите список.".to_owned());
+                }
+                engine.update_audio(AudioPreferences { output_device: name, ..engine.audio.clone() })?;
             }
         }
         Ok(Value::Null)

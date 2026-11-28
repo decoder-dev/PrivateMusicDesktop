@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::history::History;
 use crate::net::{self, NetState};
@@ -57,6 +57,18 @@ pub struct State {
     /// Установите, пока очередь пополняется из микса или радиоприемника.
     pub radio: Option<RadioKind>,
     pub radio_context: Option<RadioContinuation>,
+}
+
+/// A restorable queue, including the order used by the transport and the radio continuation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueCheckpoint {
+    pub tracks: Vec<Track>,
+    pub order: Vec<usize>,
+    pub current: usize,
+    pub position: f64,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub radio: Option<RadioContinuation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -309,6 +321,10 @@ impl Inner {
         }
     }
 
+    fn has_active_track(&self, id: &str) -> bool {
+        self.status != Status::Idle && self.queue.current().is_some_and(|track| track.id() == id)
+    }
+
     fn queue_event(&self) -> UiEvent {
         UiEvent::Queue {
             tracks: self.queue.tracks().to_vec(),
@@ -457,7 +473,8 @@ impl Shared {
         let Some(session) = inner.session.clone() else {
             // Без сеанса спрашивать не о чем; вести себя как неудачник.
             let shared = self.clone();
-            std::thread::spawn(move || shared.fail_track(&track, Error::Unauthorized));
+            let token = inner.recovery_token;
+            std::thread::spawn(move || shared.fail_track(&track, Error::Unauthorized, token));
             return;
         };
         inner.refreshed.insert(track.id());
@@ -595,8 +612,12 @@ impl Shared {
     }
 
     /// Трек не может воспроизводиться: сообщите об этом и двигайтесь дальше, в пределах ограничений.
-    fn fail_track(self: &Arc<Self>, track: &Track, error: Error) {
-        self.with(|inner, events| self.fail_track_in(inner, events, track, error));
+    fn fail_track(self: &Arc<Self>, track: &Track, error: Error, token: u64) {
+        self.with(|inner, events| {
+            if inner.recovery_token == token {
+                self.fail_track_in(inner, events, track, error);
+            }
+        });
     }
 
     fn fail_track_in(self: &Arc<Self>, inner: &mut Inner, events: &mut Vec<UiEvent>, track: &Track, error: Error) {
@@ -873,7 +894,7 @@ impl Shared {
     fn on_player_event(self: &Arc<Self>, event: PlayerEvent) {
         match event {
             PlayerEvent::Transition{from,to}=>self.with(|inner,events|{
-                if inner.queue.current().map(Track::id).as_deref()!=Some(from.as_str()){return;}
+                if !inner.has_active_track(&from) { return; }
                 if inner.queue.peek_next(true).map(Track::id).as_deref()!=Some(to.as_str()){self.remote().stop();self.start_current(inner,events);return;}
                 inner.queue.advance(true);inner.position=0.0;inner.pending_start=0.0;inner.duration=inner.queue.current().map(|track|f64::from(track.duration)).unwrap_or_default();inner.status=Status::Playing;
                 inner.prepared_tag=None;
@@ -884,7 +905,7 @@ impl Shared {
                 events.push(inner.queue_event());events.push(UiEvent::State(inner.state()));
             }),
             PlayerEvent::Position { track_id, seconds, duration } => self.with(|inner, events| {
-                if inner.queue.current().map(Track::id).as_deref() == Some(track_id.as_str()) {
+                if inner.has_active_track(&track_id) {
                     inner.position = seconds;
                     let probation = self.policy().probation_secs;
                     if inner.recovery.as_ref().and_then(|r| r.probation_from).is_some_and(|from| seconds >= from + probation) {
@@ -907,7 +928,7 @@ impl Shared {
             }
             PlayerEvent::Loading { .. } => {}
             PlayerEvent::Playing { track_id } => self.with(|inner, events| {
-                if inner.queue.current().map(Track::id).as_deref() == Some(track_id.as_str()) {
+                if inner.has_active_track(&track_id) {
                     inner.status = Status::Playing;
                     inner.failures = 0;
                     inner.refreshed.remove(&track_id);
@@ -920,7 +941,7 @@ impl Shared {
                 }
             }),
             PlayerEvent::Paused { track_id } => self.with(|inner, events| {
-                if inner.queue.current().map(Track::id).as_deref() == Some(track_id.as_str()) {
+                if inner.has_active_track(&track_id) {
                     inner.status = Status::Paused;
                     events.push(UiEvent::State(inner.state()));
                 }
@@ -941,7 +962,7 @@ impl Shared {
             }),
             PlayerEvent::Stopped => {}
             PlayerEvent::Ended { track_id } => self.with(|inner, events| {
-                if inner.queue.current().map(Track::id).as_deref() != Some(track_id.as_str()) {
+                if !inner.has_active_track(&track_id) {
                     return;
                 }
                 if std::mem::take(&mut inner.sleep_end) {
@@ -975,7 +996,7 @@ impl Shared {
             PlayerEvent::Failed { track_id, error } => {
                 let current = {
                     let inner = self.lock();
-                    inner.queue.current().cloned().filter(|t| t.id() == track_id)
+                    inner.queue.current().cloned().filter(|_| inner.has_active_track(&track_id))
                 };
                 if let Some(track) = current {
                     self.stream_failed(track, error);
@@ -1151,11 +1172,64 @@ impl Controller {
         self.shared.lock().queue_event()
     }
 
+    pub fn queue_checkpoint(&self) -> Option<QueueCheckpoint> {
+        let inner = self.shared.lock();
+        let current = inner.queue.current_index()?;
+        let mut tracks = inner.queue.tracks().to_vec();
+        for track in &mut tracks {
+            track.stream_url = None;
+        }
+        Some(QueueCheckpoint {
+            tracks,
+            current,
+            order: inner.queue.playback_order().to_vec(),
+            position: inner.position,
+            shuffle: inner.queue.shuffle(),
+            repeat: inner.queue.repeat(),
+            radio: inner.radio.as_ref().and_then(Radio::continuation),
+        })
+    }
+
+    pub(crate) fn restore_checkpoint(
+        &self,
+        checkpoint: QueueCheckpoint,
+        radio_setup: Option<RadioSetup>,
+    ) -> crate::Result<()> {
+        let QueueCheckpoint { tracks, order, current, position, shuffle, repeat, .. } = checkpoint;
+        let queue = Queue::restore(tracks, order, current, shuffle, repeat).ok_or(Error::InvalidRequest)?;
+        if !position.is_finite() || position < 0.0 {
+            return Err(Error::InvalidRequest);
+        }
+        self.shared.with(|inner, events| {
+            self.shared.remote().stop();
+            self.shared.cancel_recovery(inner, events);
+            inner.queue = queue;
+            inner.radio_generation += 1;
+            inner.radio = radio_setup.map(|setup| {
+                let mut radio = Radio::new(setup.kind, inner.radio_generation, setup.fetch, setup.offset, setup.seeds, inner.queue.tracks());
+                radio.source = setup.source;
+                radio
+            });
+            inner.failures = 0;
+            inner.refreshed.clear();
+            inner.prepared_tag = None;
+            inner.user_paused = true;
+            inner.status = Status::Idle;
+            inner.duration = inner.queue.current().map(|track| f64::from(track.duration)).unwrap_or_default();
+            inner.pending_start = if inner.duration > 0.0 { position.min(inner.duration) } else { position };
+            inner.position = inner.pending_start;
+            events.push(inner.queue_event());
+            events.push(UiEvent::State(inner.state()));
+        });
+        Ok(())
+    }
+
     pub fn play_tracks(&self, tracks: Vec<Track>, index: usize) {
         self.shared.with(|inner, events| {
             let Inner { queue, rng, .. } = inner;
             queue.replace(tracks, index, rng);
             inner.radio = None;
+            inner.pending_start = 0.0;
             inner.failures = 0;
             inner.refreshed.clear();
             events.push(inner.queue_event());
@@ -1194,6 +1268,7 @@ impl Controller {
                 inner.duration = inner.queue.current().map(|track| f64::from(track.duration)).unwrap_or_default();
                 events.push(UiEvent::State(inner.state()));
             } else {
+                inner.pending_start = 0.0;
                 self.shared.start_current(inner, events);
             }
         });
@@ -1354,6 +1429,7 @@ impl Controller {
             log::info!("next requested: queue_index={:?} queue_len={} available={} shuffle={} repeat={:?}",
                 inner.queue.current_index(), inner.queue.len(), inner.queue.peek_next(false).is_some(), inner.queue.shuffle(), inner.queue.repeat());
             if inner.queue.advance(false).is_some() {
+                inner.pending_start = 0.0;
                 inner.failures = 0;
                 inner.refreshed.clear();
                 events.push(inner.queue_event());
@@ -1389,6 +1465,7 @@ impl Controller {
         }
         self.shared.with(|inner, events| {
             if inner.queue.previous().is_some() {
+                inner.pending_start = 0.0;
                 inner.failures = 0;
                 inner.refreshed.clear();
                 events.push(inner.queue_event());
@@ -1401,6 +1478,7 @@ impl Controller {
     pub fn jump(&self, index: usize) {
         self.shared.with(|inner, events| {
             if inner.queue.jump(index).is_some() {
+                inner.pending_start = 0.0;
                 inner.failures = 0;
                 inner.refreshed.clear();
                 events.push(inner.queue_event());

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.MediaRouter2
 import android.os.Build
 import android.os.Bundle
 import androidx.core.content.ContextCompat
@@ -59,6 +60,9 @@ class MainActivity : ComponentActivity() {
                     sessionViewModel.refresh()
                 },
                 bindBackHandler = { enabled, onBack -> BackHandler(enabled, onBack) },
+                onOpenSystemOutput = if (Build.VERSION.SDK_INT >= 34) {
+                    { MediaRouter2.getInstance(this@MainActivity).showSystemOutputSwitcher() }
+                } else null,
             )
         }
     }

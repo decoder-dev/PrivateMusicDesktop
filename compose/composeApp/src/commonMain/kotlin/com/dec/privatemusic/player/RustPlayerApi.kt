@@ -59,6 +59,11 @@ class RustPlayerApi(
     })
 
     override suspend fun queueSnapshot(): QueueEvent = decode(buildJsonObject { put("command", "queue_snapshot") })
+    override fun queueHistory(): List<QueueHistoryItem> = decode(buildJsonObject { put("command", "queue_history") })
+    override fun restoreQueue(id: String) = unitCommand(buildJsonObject {
+        put("command", "restore_queue")
+        put("id", id)
+    })
     override suspend fun playNext(track: Track) = queueTrack("play_next", track)
     override suspend fun playLast(track: Track) = queueTrack("play_last", track)
     override suspend fun moveUpcoming(from: Int, to: Int) = unitCommand(buildJsonObject {
@@ -120,6 +125,17 @@ class RustPlayerApi(
     })
     override fun setVisualizer(on: Boolean) = unitCommand(buildJsonObject {
         put("command", "set_visualizer")
+        put("on", on)
+    })
+    override fun audioPreferences(): AudioPreferences = decode(buildJsonObject { put("command", "audio_preferences") })
+    override fun setTransitions(prefetch: Boolean, gapless: Boolean, crossfadeSeconds: Double) = unitCommand(buildJsonObject {
+        put("command", "set_transitions")
+        put("prefetch", prefetch)
+        put("gapless", gapless)
+        put("crossfade_seconds", crossfadeSeconds)
+    })
+    override fun setNormalization(on: Boolean) = unitCommand(buildJsonObject {
+        put("command", "set_normalization")
         put("on", on)
     })
     override fun outputDevices(): List<String> = decode(buildJsonObject { put("command", "output_devices") })

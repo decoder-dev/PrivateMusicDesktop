@@ -62,6 +62,25 @@ data class SleepTimer(
     val active: Boolean get() = remaining != null || end_of_track
 }
 
+@Serializable
+data class AudioPreferences(
+    val prefetch: Boolean = true,
+    val gapless: Boolean = true,
+    val crossfade_seconds: Double = 0.0,
+    val normalization: Boolean = false,
+    val output_device: String? = null,
+)
+
+@Serializable
+data class QueueHistoryItem(
+    val id: String,
+    val saved_at: Long,
+    val title: String,
+    val artist: String,
+    val count: Int,
+    val position: Double,
+)
+
 val demoTracks = listOf(
     Track(101, 1, "Reise, Reise", "Rammstein", duration = 250),
     Track(102, 1, "Engel", "Rammstein", duration = 264),

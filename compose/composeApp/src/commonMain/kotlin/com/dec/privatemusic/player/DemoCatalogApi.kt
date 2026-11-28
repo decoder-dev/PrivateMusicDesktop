@@ -37,6 +37,4 @@ class DemoCatalogApi : CatalogApi {
     override fun removeFromLibrary(track: Track) {
         library.removeAll { it.key == track.key }
     }
-    override fun outputDevices(): List<String> = listOf("Demo output")
-    override fun setOutputDevice(name: String?) = Unit
 }

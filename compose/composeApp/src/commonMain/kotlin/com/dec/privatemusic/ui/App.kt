@@ -32,6 +32,8 @@ private enum class Screen(val title: String, val icon: MusicIcon) {
     Profile("Профиль", MusicIcon.Profile),
     Player("Плеер", MusicIcon.Note),
     Queue("Очередь", MusicIcon.Queue),
+    QueueHistory("История очередей", MusicIcon.Queue),
+    Audio("Настройки звука", MusicIcon.Equalizer),
     Lyrics("Текст песни", MusicIcon.Lyrics),
     Equalizer("Эквалайзер", MusicIcon.Equalizer),
 }
@@ -45,6 +47,7 @@ fun PrivateMusicApp(
     onLogin: (() -> Unit)?,
     onLogout: () -> Unit,
     bindBackHandler: @Composable (Boolean, () -> Unit) -> Unit = { _, _ -> },
+    onOpenSystemOutput: (() -> Boolean)? = null,
 ) {
     val state by viewModel.state.collectAsState()
     val queue by viewModel.queue.collectAsState()
@@ -154,8 +157,11 @@ fun PrivateMusicApp(
                                     onQueue = ::openQueue,
                                     onLyrics = { open(Screen.Lyrics) },
                                     onEqualizer = { open(Screen.Equalizer) },
+                                    onAudio = { open(Screen.Audio) },
                                 )
-                                Screen.Queue -> QueueScreen(queue, ::goBack, viewModel)
+                                Screen.Queue -> QueueScreen(queue, ::goBack, viewModel) { open(Screen.QueueHistory) }
+                                Screen.QueueHistory -> QueueHistoryScreen(viewModel, session, ::goBack)
+                                Screen.Audio -> AudioSettingsScreen(viewModel, ::goBack, onOpenSystemOutput)
                                 Screen.Equalizer -> EqualizerScreen(viewModel, ::goBack)
                                 Screen.Profile -> ProfileScreen(session, onLogin, onLogout, sessionViewModel::refresh)
                                 Screen.Search -> SearchScreen(catalog, viewModel::playNext, viewModel::playLast, viewModel::play)

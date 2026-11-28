@@ -121,6 +121,7 @@ internal fun FullPlayer(
     onQueue: () -> Unit,
     onLyrics: () -> Unit,
     onEqualizer: () -> Unit,
+    onAudio: () -> Unit,
 ) {
     val playbackError by viewModel.error.collectAsState()
     val catalogError by catalog.error.collectAsState()
@@ -147,7 +148,7 @@ internal fun FullPlayer(
     val onTimer: () -> Unit = { timerOpen = true }
     val details: @Composable (Modifier) -> Unit = { modifier ->
         PlayerDetails(modifier, state, queue, viewModel, catalog, signedIn, onQueue, onLyrics,
-            onEqualizer, onTimer, timer.active, visualizer, { visualizer = !visualizer }, playbackError ?: catalogError)
+            onEqualizer, onAudio, onTimer, timer.active, visualizer, { visualizer = !visualizer }, playbackError ?: catalogError)
     }
     BoxWithConstraints(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(SelectedPanel, AppBackground)))) {
         val sideBySide = maxWidth >= 740.dp
@@ -205,6 +206,7 @@ private fun PlayerDetails(
     onQueue: () -> Unit,
     onLyrics: () -> Unit,
     onEqualizer: () -> Unit,
+    onAudio: () -> Unit,
     onTimer: () -> Unit,
     timerActive: Boolean,
     visualizer: Boolean,
@@ -281,6 +283,10 @@ private fun PlayerDetails(
                     DropdownMenuItem({ Text(if (timerActive) "Таймер сна включён" else "Таймер сна") }, {
                         more = false
                         onTimer()
+                    })
+                    DropdownMenuItem({ Text("Настройки звука") }, {
+                        more = false
+                        onAudio()
                     })
                     DropdownMenuItem({ Text(if (visualizer) "Скрыть визуализатор" else "Визуализатор") }, {
                         more = false
@@ -414,7 +420,12 @@ internal fun TrackActions(
 }
 
 @Composable
-internal fun QueueScreen(queue: QueueEvent, onBack: () -> Unit, viewModel: PlayerViewModel) {
+internal fun QueueScreen(
+    queue: QueueEvent,
+    onBack: () -> Unit,
+    viewModel: PlayerViewModel,
+    onHistory: (() -> Unit)? = null,
+) {
     val (tracks, current) = queue
     val playbackOrder = queue.playbackIndices
     val firstUpcoming = queue.currentPosition + 1
@@ -439,8 +450,11 @@ internal fun QueueScreen(queue: QueueEvent, onBack: () -> Unit, viewModel: Playe
                 GlyphButton(MusicIcon.Back, "Назад", onBack)
                 PageTitle("Очередь", Modifier.weight(1f))
             }
-            if (tracks.size > firstUpcoming) {
-                TextButton({ confirmClear = true }) { Text("Очистить следующие") }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (onHistory != null) TextButton(onHistory) { Text("История") }
+                if (tracks.size > firstUpcoming) {
+                    TextButton({ confirmClear = true }) { Text("Очистить следующие") }
+                }
             }
             if (error != null) ErrorNotice(error.orEmpty())
         }

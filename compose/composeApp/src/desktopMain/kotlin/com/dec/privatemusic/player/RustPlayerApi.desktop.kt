@@ -60,5 +60,9 @@ actual fun platformSignOut() {
 }
 actual fun platformSessionState(): SessionState =
     if (System.getProperty("pm.compose.demo") == "1") SessionState(signed_in = true, profile = Profile(first_name = "Demo")) else sharedApi.sessionState()
+internal actual val desktopOutputSelection: Boolean = true
+internal actual fun formatQueueHistoryDate(savedAt: Long): String =
+    java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(savedAt))
+
 actual fun platformCatalogApi(): CatalogApi =
     if (System.getProperty("pm.compose.demo") == "1") DemoCatalogApi() else sharedApi

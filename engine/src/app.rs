@@ -314,6 +314,13 @@ impl App {
         Ok(())
     }
 
+    pub fn restore_queue_checkpoint(&self, checkpoint: crate::controller::QueueCheckpoint) -> Result<()> {
+        let radio = checkpoint.radio.as_ref().map(|radio| {
+            self.radio_setup(radio.source.clone(), &checkpoint.tracks, Some(radio.next_offset))
+        }).transpose()?;
+        self.controller.restore_checkpoint(checkpoint, radio)
+    }
+
     fn radio_setup(&self, source: RadioSource, tracks: &[Track], next_offset: Option<u32>) -> Result<radio::RadioSetup> {
         let mut saved_source = source.clone();
         if let RadioSource::Similar { seed } = &mut saved_source { seed.stream_url = None; }

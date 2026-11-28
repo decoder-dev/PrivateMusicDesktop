@@ -16,8 +16,6 @@ interface CatalogApi {
     fun lyrics(track: Track): Lyrics?
     fun addToLibrary(track: Track): Track
     fun removeFromLibrary(track: Track)
-    fun outputDevices(): List<String>
-    fun setOutputDevice(name: String?)
 }
 
 @Serializable

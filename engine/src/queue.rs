@@ -79,6 +79,26 @@ impl Queue {
         self.rebuild_order(start, rng);
     }
 
+    pub(crate) fn restore(
+        tracks: Vec<Track>,
+        order: Vec<usize>,
+        current: usize,
+        shuffle: bool,
+        repeat: Repeat,
+    ) -> Option<Self> {
+        if order.len() != tracks.len() {
+            return None;
+        }
+        let mut seen = vec![false; tracks.len()];
+        for index in &order {
+            if std::mem::replace(seen.get_mut(*index)?, true) {
+                return None;
+            }
+        }
+        let cursor = order.iter().position(|index| *index == current)?;
+        Some(Self { tracks, order, cursor: Some(cursor), shuffle, repeat })
+    }
+
     fn rebuild_order<R: Rng>(&mut self, current: usize, rng: &mut R) {
         if self.shuffle {
             let mut rest: Vec<usize> = (0..self.tracks.len()).filter(|i| *i != current).collect();

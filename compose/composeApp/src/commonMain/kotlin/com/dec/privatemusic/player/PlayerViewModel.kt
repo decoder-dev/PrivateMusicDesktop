@@ -23,6 +23,9 @@ class PlayerViewModel(
     private val json = Json { ignoreUnknownKeys = true }
     private val mutableState = MutableStateFlow(PlayerState())
     private val mutableQueue = MutableStateFlow(QueueEvent())
+    private val mutableHistory = MutableStateFlow<List<QueueHistoryItem>>(emptyList())
+    private val mutableAudio = MutableStateFlow(AudioPreferences())
+    private val mutableOutputs = MutableStateFlow<List<String>>(emptyList())
     private val mutableEqualizer = MutableStateFlow<List<Float>?>(null)
     private val mutableTimer = MutableStateFlow(SleepTimer())
     private val mutableSpectrum = MutableStateFlow<List<Float>>(emptyList())
@@ -33,6 +36,9 @@ class PlayerViewModel(
 
     val state: StateFlow<PlayerState> = mutableState.asStateFlow()
     val queue: StateFlow<QueueEvent> = mutableQueue.asStateFlow()
+    val queueHistory = mutableHistory.asStateFlow()
+    val audioPreferences = mutableAudio.asStateFlow()
+    val outputDevices = mutableOutputs.asStateFlow()
     val equalizer = mutableEqualizer.asStateFlow()
     val sleepTimer = mutableTimer.asStateFlow()
     val spectrum = mutableSpectrum.asStateFlow()
@@ -66,6 +72,7 @@ class PlayerViewModel(
             mutableQueue.value = api.queueSnapshot()
             mutableEqualizer.value = api.equalizer()
             mutableTimer.value = api.sleepTimer()
+            mutableAudio.value = api.audioPreferences()
         }
     }
 
@@ -94,6 +101,34 @@ class PlayerViewModel(
     fun moveUpcoming(index: Int, to: Int) = run { api.moveUpcoming(index, to) }
     fun removeFromQueue(index: Int) = run { api.removeFromQueue(index) }
     fun clearUpcoming() = run { api.clearUpcoming() }
+    fun refreshQueueHistory() = run {
+        mutableHistory.value = emptyList()
+        mutableHistory.value = api.queueHistory()
+    }
+    fun restoreQueue(id: String) = run {
+        api.restoreQueue(id)
+        mutableQueue.value = api.queueSnapshot()
+        mutableHistory.value = api.queueHistory()
+    }
+
+    fun setTransitions(prefetch: Boolean? = null, gapless: Boolean? = null, crossfadeSeconds: Double? = null) = run {
+        val current = api.audioPreferences()
+        api.setTransitions(
+            prefetch ?: current.prefetch,
+            gapless ?: current.gapless,
+            crossfadeSeconds ?: current.crossfade_seconds,
+        )
+        mutableAudio.value = api.audioPreferences()
+    }
+    fun setNormalization(on: Boolean) = run {
+        api.setNormalization(on)
+        mutableAudio.value = api.audioPreferences()
+    }
+    fun refreshOutputDevices() = run { mutableOutputs.value = api.outputDevices() }
+    fun setOutputDevice(name: String?) = run {
+        api.setOutputDevice(name)
+        mutableAudio.value = api.audioPreferences()
+    }
     fun setEqualizer(gains: List<Float>?) = run {
         api.setEqualizer(gains)
         mutableEqualizer.value = api.equalizer()

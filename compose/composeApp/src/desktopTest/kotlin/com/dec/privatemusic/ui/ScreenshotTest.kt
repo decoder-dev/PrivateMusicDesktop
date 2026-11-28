@@ -79,6 +79,25 @@ class ScreenshotTest {
     }
 
     @Test
+    fun historyAndAudioSettingsRenderToPng() = runBlocking {
+        val api = DemoPlayerApi()
+        api.playTracks(demoTracks, 1)
+        api.seek(42.0)
+        api.playTracks(demoTracks.reversed(), 0)
+        val viewModel = PlayerViewModel(api, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        viewModel.start()
+        try {
+            viewModel.refreshQueueHistory()
+            viewModel.setTransitions(crossfadeSeconds = 3.5)
+            viewModel.setNormalization(true)
+            renderScreen("player-history") { QueueHistoryScreen(viewModel, SessionState(), {}) }
+            renderScreen("player-audio-settings") { AudioSettingsScreen(viewModel, {}) }
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
     fun catalogScreensRenderToPng() {
         renderScreen("profile") {
             ProfileScreen(SessionState(signed_in = true, profile = Profile(first_name = "Demo", last_name = "Listener")), null, {}, {})
