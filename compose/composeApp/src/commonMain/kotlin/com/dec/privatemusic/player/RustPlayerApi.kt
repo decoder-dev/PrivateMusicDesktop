@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -34,7 +35,9 @@ class RustPlayerApi(
         encodeDefaults = true
     },
 ) : PlayerApi, CatalogApi {
-    override suspend fun state(): PlayerState = decode(buildJsonObject { put("command", "player_state") })
+    private val playerStateRequest = buildJsonObject { put("command", "player_state") }
+
+    override suspend fun state(): PlayerState = decode(playerStateRequest)
 
     override suspend fun playTracks(tracks: List<Track>, index: Int) = unitCommand(buildJsonObject {
         put("command", "play_tracks")
@@ -104,10 +107,128 @@ class RustPlayerApi(
     override suspend fun playRadio(source: JsonObject, tracks: List<Track>, index: Int, nextOffset: Int?) = unitCommand(buildJsonObject { put("command", "play_radio"); put("source", source); putJsonArray("tracks") { tracks.forEach { add(json.encodeToJsonElement(Track.serializer(), it)) } }; put("index", index); put("next_offset", nextOffset) })
     override fun recommendations(): List<Track> = decode(buildJsonObject { put("command", "recommendations") })
     override fun newReleases(): List<Album> = decode(buildJsonObject { put("command", "new_releases") })
+    override fun playlists(offset: Int, count: Int): CatalogPage<Playlist> =
+        decode(paged("playlists", offset, count))
+    override fun playlistTracks(playlist: Playlist, offset: Int, count: Int): TrackPage =
+        decode(paged("playlist_tracks", offset, count) { put("playlist", json.encodeToJsonElement(Playlist.serializer(), playlist)) })
+    override fun followedAlbums(offset: Int, count: Int): CatalogPage<Album> =
+        decode(paged("followed_albums", offset, count))
+    override fun searchAlbums(query: String, offset: Int, count: Int): CatalogPage<Album> =
+        decode(paged("search_albums", offset, count) { put("query", query) })
+    override fun albumTracks(album: Album, offset: Int, count: Int): AlbumTracks =
+        decode(paged("album_tracks", offset, count) { put("album", json.encodeToJsonElement(Album.serializer(), album)) })
+    override fun searchArtists(query: String, offset: Int, count: Int): List<Artist> =
+        decode(paged("search_artists", offset, count) { put("query", query) })
+    override fun artistTracks(id: String, offset: Int, count: Int): TrackPage =
+        decode(paged("artist_tracks", offset, count) { put("id", id) })
+    override fun artistAlbums(id: String, offset: Int, count: Int): ArtistAlbums =
+        decode(paged("artist_albums", offset, count) { put("id", id) })
+    override fun friends(offset: Int, count: Int): CatalogPage<Profile> =
+        decode(paged("friends", offset, count))
+    override fun friendTracks(id: Long, offset: Int, count: Int): TrackPage =
+        decode(paged("friend_tracks", offset, count) { put("id", id) })
+    override fun friendPlaylists(id: Long, offset: Int, count: Int): CatalogPage<Playlist> =
+        decode(paged("friend_playlists", offset, count) { put("id", id) })
+    override fun createPlaylist(title: String, description: String, hidden: Boolean): Playlist = decode(buildJsonObject {
+        put("command", "create_playlist")
+        put("title", title)
+        put("description", description)
+        put("hidden", hidden)
+    })
+    override fun editPlaylist(playlist: Playlist, title: String, description: String): Playlist = decode(buildJsonObject {
+        put("command", "edit_playlist")
+        put("playlist", json.encodeToJsonElement(Playlist.serializer(), playlist))
+        put("title", title)
+        put("description", description)
+    })
+    override fun deletePlaylist(playlist: Playlist) = unitCommand(buildJsonObject {
+        put("command", "delete_playlist")
+        put("playlist", json.encodeToJsonElement(Playlist.serializer(), playlist))
+    })
+    override fun addToPlaylist(playlist: Playlist, track: Track) = unitCommand(buildJsonObject {
+        put("command", "add_to_playlist")
+        put("playlist", json.encodeToJsonElement(Playlist.serializer(), playlist))
+        put("track", json.encodeToJsonElement(Track.serializer(), track))
+    })
+    override fun removeFromPlaylist(playlist: Playlist, track: Track) = unitCommand(buildJsonObject {
+        put("command", "remove_from_playlist")
+        put("playlist", json.encodeToJsonElement(Playlist.serializer(), playlist))
+        put("track", json.encodeToJsonElement(Track.serializer(), track))
+    })
+    override fun followAlbum(album: Album, follow: Boolean) = unitCommand(buildJsonObject {
+        put("command", "follow_album")
+        put("album", json.encodeToJsonElement(Album.serializer(), album))
+        put("follow", follow)
+    })
+    override fun listeningHistory(): List<ListeningEntry> = decode(buildJsonObject {
+        put("command", "listening_history")
+    })
+    override fun clearListeningHistory() = unitCommand(buildJsonObject {
+        put("command", "clear_listening_history")
+    })
+    override fun listeningStats(scope: String, choice: String?): ListeningStats = decode(buildJsonObject {
+        put("command", "listening_stats")
+        put("scope", scope)
+        put("choice", choice)
+    })
+    override fun resetListeningStats() = unitCommand(buildJsonObject {
+        put("command", "reset_listening_stats")
+    })
+    override fun setUtcOffset(minutes: Int) = unitCommand(buildJsonObject {
+        put("command", "set_utc_offset")
+        put("minutes", minutes)
+    })
+    override fun removeListeningHistory(track: Track) = unitCommand(buildJsonObject {
+        put("command", "remove_listening_history")
+        put("track_id", track.key)
+    })
+
+    override fun monthPlays(): Map<String, Int> = decode(buildJsonObject { put("command", "month_plays") })
+    override fun smartRules(): List<SmartRule> = decode(buildJsonObject { put("command", "smart_rules") })
+    override fun saveSmartRules(rules: List<SmartRule>) = unitCommand(buildJsonObject {
+        put("command", "save_smart_rules")
+        putJsonArray("rules") { rules.forEach { add(json.encodeToJsonElement(SmartRule.serializer(), it)) } }
+    })
+    override fun taste(): TastePreferences = decode(buildJsonObject { put("command", "taste_preferences") })
+    override fun setTaste(preferences: TastePreferences) = unitCommand(buildJsonObject {
+        put("command", "set_taste")
+        put("preferences", json.encodeToJsonElement(TastePreferences.serializer(), preferences))
+    })
+
+    private fun paged(command: String, offset: Int, count: Int, payload: JsonObjectBuilder.() -> Unit = {}) =
+        buildJsonObject {
+            put("command", command)
+            put("offset", offset)
+            put("count", count)
+            payload()
+        }
+
     override fun downloads(): List<OfflineTrack> = decode(buildJsonObject { put("command", "downloads") })
+    override fun localAudio(): List<OfflineTrack> = decode(buildJsonObject { put("command", "local_audio") })
+    override fun importLocalAudio(path: String, displayName: String): OfflineTrack = decode(buildJsonObject {
+        put("command", "import_local_audio")
+        put("path", path)
+        put("name", displayName)
+    })
     override fun download(track: Track): OfflineTrack = decode(buildJsonObject { put("command", "download"); put("track", json.encodeToJsonElement(track)) })
     override fun removeDownload(trackId: String): Boolean = decode(buildJsonObject { put("command", "remove_download"); put("track_id", trackId) })
     override fun lyrics(track: Track): Lyrics? = decode(buildJsonObject { put("command", "lyrics"); put("track", json.encodeToJsonElement(track)) })
+    override fun lyricsVersions(track: Track): List<Lyrics> = decode(lyricsCommand("lyrics_versions", track))
+    override fun personalLyrics(track: Track): PersonalLyrics = decode(lyricsCommand("personal_lyrics", track))
+    override fun setLyricsOffset(track: Track, offset: Double) =
+        unitCommand(lyricsCommand("set_lyrics_offset", track) { put("offset", offset) })
+    override fun saveLyricsVersion(track: Track, lyrics: Lyrics) = unitCommand(lyricsCommand("save_lyrics_version", track) {
+        put("lyrics", json.encodeToJsonElement(Lyrics.serializer(), lyrics))
+    })
+    override fun importLyrics(track: Track, raw: String) = unitCommand(lyricsCommand("import_lyrics", track) { put("raw", raw) })
+    override fun resetPersonalLyrics(track: Track) = unitCommand(lyricsCommand("reset_personal_lyrics", track))
+
+    private fun lyricsCommand(command: String, track: Track, payload: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
+        put("command", command)
+        put("track", json.encodeToJsonElement(Track.serializer(), track))
+        payload()
+    }
+
     override fun addToLibrary(track: Track): Track = decode(buildJsonObject { put("command", "add_to_library"); put("track", json.encodeToJsonElement(track)) })
     override fun removeFromLibrary(track: Track) = unitCommand(buildJsonObject { put("command", "remove_from_library"); put("track", json.encodeToJsonElement(track)) })
     override fun setShuffle(on: Boolean) = unitCommand(buildJsonObject { put("command", "set_shuffle"); put("on", on) })
@@ -137,6 +258,15 @@ class RustPlayerApi(
     override fun setNormalization(on: Boolean) = unitCommand(buildJsonObject {
         put("command", "set_normalization")
         put("on", on)
+    })
+    override fun setPlaybackPreferences(highQuality: Boolean?, advanceOnError: Boolean?) = unitCommand(buildJsonObject {
+        put("command", "set_playback_preferences")
+        put("high_quality", highQuality)
+        put("advance_on_error", advanceOnError)
+    })
+    override fun setAudioProcessing(settings: AudioProcessing) = unitCommand(buildJsonObject {
+        put("command", "set_audio_processing")
+        put("settings", json.encodeToJsonElement(AudioProcessing.serializer(), settings))
     })
     override fun outputDevices(): List<String> = decode(buildJsonObject { put("command", "output_devices") })
     override fun setOutputDevice(name: String?) = unitCommand(buildJsonObject { put("command", "set_output_device"); put("name", name) })

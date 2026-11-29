@@ -235,7 +235,7 @@ private fun PlayerDetails(
                 if (favorite == null) MusicIcon.Heart else MusicIcon.HeartFilled,
                 if (favorite == null) "Добавить в мою музыку" else "Убрать из моей музыки",
                 { track?.let(catalog::toggleFavorite) },
-                enabled = track != null && canFavorite,
+                enabled = track != null && track.owner_id != 0L && canFavorite,
                 active = favorite != null,
             )
         }
@@ -277,8 +277,11 @@ private fun PlayerDetails(
                 var more by remember { mutableStateOf(false) }
                 PlayerShortcut("Ещё", MusicIcon.More, { more = true }, Modifier.fillMaxWidth(), active = timerActive || visualizer)
                 DropdownMenu(more, { more = false }) {
-                    if (signedIn && track != null) {
+                    if (signedIn && track != null && track.owner_id != 0L) {
                         DropdownMenuItem({ Text("Скачать трек") }, { more = false; catalog.download(track) })
+                        DropdownMenuItem({ Text("Меньше такого") }, { more = false; catalog.adjustTaste(track, "less") })
+                        DropdownMenuItem({ Text("Не предлагать этот трек") }, { more = false; catalog.adjustTaste(track, "tracks") })
+                        DropdownMenuItem({ Text("Не предлагать исполнителя") }, { more = false; catalog.adjustTaste(track, "artists") })
                     }
                     DropdownMenuItem({ Text(if (timerActive) "Таймер сна включён" else "Таймер сна") }, {
                         more = false

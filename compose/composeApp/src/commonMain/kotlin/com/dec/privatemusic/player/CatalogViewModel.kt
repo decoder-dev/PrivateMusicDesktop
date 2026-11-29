@@ -18,7 +18,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 data class MixLaunch(val source: JsonObject, val tracks: List<Track>, val nextOffset: Int?)
-data class TrackLyrics(val trackKey: String, val lyrics: Lyrics? = null, val error: String? = null)
+data class TrackLyrics(val trackKey: String, val lyrics: Lyrics? = null, val error: String? = null, val offset: Double = 0.0)
 
 class CatalogViewModel(
     private val api: CatalogApi,
@@ -56,9 +56,11 @@ class CatalogViewModel(
     val searching: StateFlow<Boolean> = mutableSearching.asStateFlow()
 
     fun start() {
+        run { api.setUtcOffset(platformUtcOffset()) }
         run {
             mutableLibrary.value = api.library().items
             mutableCanFavorite.value = true
+            refreshFamiliarTracks()
         }
         run { mutableRecommendations.value = api.recommendations() }
         run { mutableReleases.value = api.newReleases() }
@@ -148,10 +150,30 @@ class CatalogViewModel(
                 mutableLibrary.update { tracks -> listOf(added) + tracks.filterNot { it.key == added.key } }
                 if (added.key != track.key) mutableFavoriteCopies.update { it + (track.key to added) }
             }
+            refreshFamiliarTracks()
         } finally {
             mutableCanFavorite.value = true
             favoriteOperation.unlock()
         }
+    }
+
+    private fun refreshFamiliarTracks() {
+        val familiar = mutableLibrary.value.map(Track::key).take(20_000)
+        runCatching {
+            val preferences = api.taste()
+            if (preferences.familiar != familiar) api.setTaste(preferences.copy(familiar = familiar))
+        }
+    }
+
+    fun adjustTaste(track: Track, kind: String) = run {
+        val current = api.taste()
+        val preferences = when (kind) {
+            "less" -> current.copy(less = (current.less + track.key).distinct().takeLast(5_000))
+            "tracks" -> current.copy(tracks = (current.tracks + track.key).distinct().takeLast(5_000))
+            "artists" -> current.copy(artists = (current.artists + track.artist.trim().lowercase()).filter(String::isNotBlank).distinct().takeLast(1000))
+            else -> return@run
+        }
+        api.setTaste(preferences)
     }
 
     fun download(track: Track) = run {
@@ -168,10 +190,13 @@ class CatalogViewModel(
         lyricsJob?.cancel()
         mutableLyrics.value = null
         lyricsJob = scope.launch {
-            val result = runCatching { api.lyrics(track) }
+            val result = runCatching {
+                val personal = api.personalLyrics(track)
+                TrackLyrics(track.key, personal.lyrics ?: api.lyrics(track), offset = personal.offset)
+            }
             ensureActive()
             mutableLyrics.value = result.fold(
-                onSuccess = { TrackLyrics(track.key, lyrics = it) },
+                onSuccess = { it },
                 onFailure = { TrackLyrics(track.key, error = it.message ?: "Не удалось загрузить текст") },
             )
         }

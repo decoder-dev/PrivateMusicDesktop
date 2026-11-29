@@ -26,6 +26,7 @@ actual fun platformPlayerApi(): PlayerApi = sharedPlayer
 actual fun platformSignIn(session: Session) = sharedApi.signIn(session)
 actual fun platformSignOut() = sharedApi.signOut()
 actual fun platformSessionState(): SessionState = sharedApi.sessionState()
+internal actual fun platformUtcOffset(): Int = java.time.OffsetDateTime.now().offset.totalSeconds / 60
 internal actual val desktopOutputSelection: Boolean = false
 internal actual fun formatQueueHistoryDate(savedAt: Long): String =
     java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(savedAt))

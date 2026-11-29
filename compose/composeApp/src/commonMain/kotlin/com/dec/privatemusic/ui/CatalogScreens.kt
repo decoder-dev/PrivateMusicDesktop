@@ -20,7 +20,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -32,7 +34,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-fun ProfileScreen(session: SessionState, onLogin: (() -> Unit)?, onLogout: () -> Unit, onSessionChanged: () -> Unit) {
+fun ProfileScreen(
+    session: SessionState,
+    onLogin: (() -> Unit)?,
+    onLogout: () -> Unit,
+    onSessionChanged: () -> Unit,
+    onOpenLibrary: (() -> Unit)? = null,
+    onOpenHistory: (() -> Unit)? = null,
+    onOpenStatistics: (() -> Unit)? = null,
+    onOpenAudio: (() -> Unit)? = null,
+    onOpenLocalAudio: (() -> Unit)? = null,
+    onOpenSmart: (() -> Unit)? = null,
+    onOpenTaste: (() -> Unit)? = null,
+) {
     var manualLogin by remember { mutableStateOf(false) }
     CatalogColumn("Профиль") {
         item {
@@ -63,6 +77,27 @@ fun ProfileScreen(session: SessionState, onLogin: (() -> Unit)?, onLogout: () ->
                     Button(onClick = { if (onLogin != null) onLogin() else manualLogin = true }) { Text("Войти через VK") }
                 }
             }
+        }
+        if (session.signed_in && onOpenLibrary != null) item {
+            CollectionRow("Медиатека", "Плейлисты, альбомы, исполнители и друзья", null, "library", onOpenLibrary)
+        }
+        if (session.signed_in && onOpenSmart != null) item {
+            CollectionRow("Умные плейлисты", "", null, "smart", onOpenSmart)
+        }
+        if (session.signed_in && onOpenTaste != null) item {
+            CollectionRow("Вкусы Selena", "", null, "taste", onOpenTaste)
+        }
+        if (onOpenLocalAudio != null) item {
+            CollectionRow("Локальные файлы", "Музыка с устройства", null, "local-audio", onOpenLocalAudio)
+        }
+        if (onOpenHistory != null) item {
+            CollectionRow("История прослушиваний", "", null, "listening-history", onOpenHistory)
+        }
+        if (onOpenStatistics != null) item {
+            CollectionRow("Статистика", "", null, "listening-stats", onOpenStatistics)
+        }
+        if (onOpenAudio != null) item {
+            CollectionRow("Настройки звука", "", null, "audio", onOpenAudio)
         }
     }
     if (manualLogin) SessionLoginDialog(onDismiss = { manualLogin = false }, onSessionChanged = onSessionChanged)
@@ -175,7 +210,7 @@ fun SearchScreen(
 }
 
 @Composable
-fun MixesScreen(catalog: CatalogViewModel, onPlayMix: (MixLaunch) -> Unit) {
+fun MixesScreen(catalog: CatalogViewModel, onOpenAlbum: ((Album) -> Unit)? = null, onPlayMix: (MixLaunch) -> Unit) {
     val mixes by catalog.mixes.collectAsState()
     val releases by catalog.releases.collectAsState()
     val loading by catalog.loading.collectAsState()
@@ -204,17 +239,18 @@ fun MixesScreen(catalog: CatalogViewModel, onPlayMix: (MixLaunch) -> Unit) {
             }
         }
         items(releases) { album ->
-            CatalogTile(album.title, album.artists.joinToString { it.name }, album.artwork_url, "${album.owner_id}_${album.album_id}")
+            CatalogTile(album.title, album.artists.joinToString { it.name }, album.artwork_url, "${album.owner_id}_${album.album_id}",
+                opensDetails = true, onClick = onOpenAlbum?.let { open -> { open(album) } })
         }
     }
 }
 
 @Composable
-private fun CatalogTile(title: String, detail: String, artwork: String?, key: String, onClick: (() -> Unit)? = null) {
+private fun CatalogTile(title: String, detail: String, artwork: String?, key: String, opensDetails: Boolean = false, onClick: (() -> Unit)? = null) {
     val shape = RoundedCornerShape(18.dp)
     Column(
         Modifier.fillMaxWidth().clip(shape).background(Panel)
-            .then(if (onClick == null) Modifier else Modifier.clickable(onClickLabel = "Воспроизвести", onClick = onClick))
+            .then(if (onClick == null) Modifier else Modifier.clickable(onClickLabel = if (opensDetails) "Открыть альбом" else "Воспроизвести", onClick = onClick))
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -226,7 +262,7 @@ private fun CatalogTile(title: String, detail: String, artwork: String?, key: St
                         .clip(RoundedCornerShape(10.dp)).background(Highlight),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Glyph(MusicIcon.Play, Modifier.size(16.dp), MaterialTheme.colorScheme.onPrimary)
+                    Glyph(if (opensDetails) MusicIcon.Expand else MusicIcon.Play, Modifier.size(16.dp), MaterialTheme.colorScheme.onPrimary)
                 }
             }
         }
@@ -278,6 +314,7 @@ fun DownloadsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LyricsScreen(
     track: Track?,
@@ -285,15 +322,45 @@ fun LyricsScreen(
     position: Double = 0.0,
     onBack: (() -> Unit)? = null,
     onSeek: ((Double) -> Unit)? = null,
+    api: CatalogApi? = null,
+    pickLrc: LrcPicker? = null,
 ) {
     val result by catalog.lyrics.collectAsState()
     val currentResult = result?.takeIf { it.trackKey == track?.key }
     val lyrics = currentResult?.lyrics
-    val error = currentResult?.error
+    var actionError by remember(track?.key) { mutableStateOf<String?>(null) }
+    var versions by remember(track?.key) { mutableStateOf<List<Lyrics>?>(null) }
+    var busy by remember(track?.key) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    val shift = currentResult?.offset ?: 0.0
     LaunchedEffect(track?.key) { if (track != null) catalog.lyrics(track) }
+    fun modify(action: () -> Unit) {
+        val target = track ?: return
+        busy = true
+        scope.launch {
+            try {
+                actionError = catalogAction(action) { catalog.lyrics(target) }
+            } finally {
+                busy = false
+            }
+        }
+    }
+    versions?.let { candidates ->
+        AlertDialog(onDismissRequest = { versions = null }, title = { Text("Версия текста") }, text = {
+            Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                candidates.forEach { version ->
+                    TextButton({
+                        versions = null
+                        if (track != null && api != null) modify { api.saveLyricsVersion(track, version) }
+                    }) { Text("${version.source} · ${if (version.lines.isEmpty()) "без тайминга" else "${version.lines.size} строк"}") }
+                }
+            }
+        }, confirmButton = { TextButton({ versions = null }) { Text("Закрыть") } })
+    }
     val lines = lyrics?.lines.orEmpty()
-    val currentLine = lines.indexOfLast { it.time <= position }
-    CatalogColumn("Текст песни", error, onBack) {
+    val currentLine = lines.indexOfLast { it.time + shift <= position }
+    CatalogColumn("Текст песни", actionError ?: currentResult?.error, onBack) {
         if (track == null) {
             item { EmptyState(MusicIcon.Note, "Трек не выбран", "Открой плеер и выбери трек.") }
         } else {
@@ -306,9 +373,44 @@ fun LyricsScreen(
                     }
                 }
             }
+            if (api != null) item {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (pickLrc != null) TextButton(enabled = !busy, onClick = {
+                        pickLrc { picked ->
+                            picked.onSuccess { raw -> if (raw != null) modify { api.importLyrics(track, raw) } }
+                                .onFailure { actionError = it.message ?: "Не удалось открыть LRC." }
+                        }
+                    }) { Text("Импортировать LRC") }
+                    TextButton(enabled = !busy, onClick = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                actionError = catalogAction({ api.lyricsVersions(track) }) { loaded ->
+                                    val unique = (listOfNotNull(lyrics) + loaded).distinctBy { it.text }
+                                    if (unique.isEmpty()) throw PlayerException("Другие версии текста не найдены.")
+                                    versions = unique
+                                }
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }) { Text("Версии текста") }
+                    TextButton(enabled = !busy, onClick = { modify { api.resetPersonalLyrics(track) } }) { Text("Сбросить правки") }
+                    if (lyrics != null) TextButton({ clipboard.setText(AnnotatedString(lyrics.text)) }) { Text("Копировать") }
+                }
+            }
+            if (api != null && lines.isNotEmpty()) item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ modify { api.setLyricsOffset(track, (shift - 0.5).coerceAtLeast(-30.0)) } },
+                        enabled = !busy && shift > -30.0) { Text("−0,5 с") }
+                    Text("Сдвиг ${shift.toString().replace('.', ',')} с", color = TextMuted)
+                    TextButton({ modify { api.setLyricsOffset(track, (shift + 0.5).coerceAtMost(30.0)) } },
+                        enabled = !busy && shift < 30.0) { Text("+0,5 с") }
+                }
+            }
             if (currentResult == null) {
                 item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            } else if (lyrics == null && error == null) {
+            } else if (lyrics == null && currentResult.error == null) {
                 item { Text("Текст пока недоступен", color = TextMuted) }
             }
             itemsIndexed(lines) { index, line ->
@@ -316,7 +418,7 @@ fun LyricsScreen(
                     line.text,
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp))
                         .background(if (index == currentLine) SelectedPanel else AppBackground)
-                        .then(if (onSeek == null) Modifier else Modifier.clickable(onClickLabel = "Перейти к строке") { onSeek(line.time) })
+                        .then(if (onSeek == null) Modifier else Modifier.clickable(onClickLabel = "Перейти к строке") { onSeek((line.time + shift).coerceAtLeast(0.0)) })
                         .padding(12.dp),
                     color = if (index == currentLine) Highlight else TextMuted,
                     style = MaterialTheme.typography.titleMedium,
@@ -330,7 +432,7 @@ fun LyricsScreen(
 }
 
 @Composable
-private fun CatalogColumn(
+internal fun CatalogColumn(
     title: String,
     error: String? = null,
     onBack: (() -> Unit)? = null,

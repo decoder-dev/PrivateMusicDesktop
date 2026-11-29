@@ -11,6 +11,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,6 +31,12 @@ private enum class Screen(val title: String, val icon: MusicIcon) {
     Mixes("Миксы", MusicIcon.Mix),
     Downloads("Загрузки", MusicIcon.Download),
     Profile("Профиль", MusicIcon.Profile),
+    Library("Медиатека", MusicIcon.Note),
+    ListeningHistory("История прослушиваний", MusicIcon.Queue),
+    LocalAudio("Локальные файлы", MusicIcon.Note),
+    Statistics("Статистика", MusicIcon.Mix),
+    Smart("Умные плейлисты", MusicIcon.Mix),
+    Taste("Вкусы Selena", MusicIcon.Mix),
     Player("Плеер", MusicIcon.Note),
     Queue("Очередь", MusicIcon.Queue),
     QueueHistory("История очередей", MusicIcon.Queue),
@@ -37,6 +44,8 @@ private enum class Screen(val title: String, val icon: MusicIcon) {
     Lyrics("Текст песни", MusicIcon.Lyrics),
     Equalizer("Эквалайзер", MusicIcon.Equalizer),
 }
+
+private fun Screen.requiresSession() = this == Screen.Search || this == Screen.Mixes || this == Screen.Library || this == Screen.Smart || this == Screen.Taste
 
 private val MainScreens = listOf(Screen.Home, Screen.Search, Screen.Mixes, Screen.Downloads, Screen.Profile)
 
@@ -48,12 +57,16 @@ fun PrivateMusicApp(
     onLogout: () -> Unit,
     bindBackHandler: @Composable (Boolean, () -> Unit) -> Unit = { _, _ -> },
     onOpenSystemOutput: (() -> Boolean)? = null,
+    onImportLocalAudio: LocalAudioPicker? = null,
+    onPickLrc: LrcPicker? = null,
 ) {
     val state by viewModel.state.collectAsState()
     val queue by viewModel.queue.collectAsState()
     val playerError by viewModel.error.collectAsState()
     val session by sessionViewModel.state.collectAsState()
-    val catalog = remember(session.signed_in) { CatalogViewModel(platformCatalogApi()) }
+    val catalogApi = remember(session.signed_in) { platformCatalogApi() }
+    val catalog = remember(catalogApi) { CatalogViewModel(catalogApi) }
+    var libraryPath by remember(catalogApi) { mutableStateOf<List<LibrarySelection>>(emptyList()) }
     val library by catalog.library.collectAsState()
     val recommendations by catalog.recommendations.collectAsState()
     val catalogError by catalog.error.collectAsState()
@@ -69,7 +82,7 @@ fun PrivateMusicApp(
     LaunchedEffect(sessionViewModel) { sessionViewModel.start() }
     LaunchedEffect(session.signed_in) { if (session.signed_in) catalog.start() }
     LaunchedEffect(session.signed_in, screen) {
-        if (!session.signed_in && !catalog.isDemo && (screen == Screen.Search || screen == Screen.Mixes)) {
+        if (!session.signed_in && !catalog.isDemo && screen.requiresSession()) {
             screen = Screen.Profile
         }
     }
@@ -78,7 +91,7 @@ fun PrivateMusicApp(
     DisposableEffect(catalog) { onDispose { catalog.close() } }
 
     fun available(destination: Screen): Screen = when {
-        (destination == Screen.Search || destination == Screen.Mixes) && !session.signed_in && !catalog.isDemo -> Screen.Profile
+        destination.requiresSession() && !session.signed_in && !catalog.isDemo -> Screen.Profile
         else -> destination
     }
 
@@ -98,8 +111,20 @@ fun PrivateMusicApp(
     fun openQueue() = open(Screen.Queue)
 
     fun goBack() {
+        if (screen == Screen.Library && libraryPath.isNotEmpty()) {
+            libraryPath = libraryPath.dropLast(1)
+            return
+        }
         screen = available(history.lastOrNull() ?: Screen.Home)
         history = history.dropLast(1)
+    }
+
+    fun openLibrary(selection: LibrarySelection?) {
+        if (screen != Screen.Library) {
+            open(Screen.Library)
+            libraryPath = emptyList()
+        }
+        if (selection != null && libraryPath.lastOrNull() != selection) libraryPath += selection
     }
 
     bindBackHandler(screen != Screen.Home, ::goBack)
@@ -146,6 +171,7 @@ fun PrivateMusicApp(
                                     onOpenPlayer = ::openPlayer,
                                     onOpenQueue = ::openQueue,
                                     onOpenProfile = { navigate(Screen.Profile) },
+                                    onOpenLibrary = { openLibrary(null) },
                                 )
                                 Screen.Player -> FullPlayer(
                                     state = state,
@@ -163,11 +189,28 @@ fun PrivateMusicApp(
                                 Screen.QueueHistory -> QueueHistoryScreen(viewModel, session, ::goBack)
                                 Screen.Audio -> AudioSettingsScreen(viewModel, ::goBack, onOpenSystemOutput)
                                 Screen.Equalizer -> EqualizerScreen(viewModel, ::goBack)
-                                Screen.Profile -> ProfileScreen(session, onLogin, onLogout, sessionViewModel::refresh)
+                                Screen.Profile -> ProfileScreen(
+                                    session, onLogin, onLogout, sessionViewModel::refresh,
+                                    onOpenLibrary = { openLibrary(null) },
+                                    onOpenHistory = { open(Screen.ListeningHistory) },
+                                    onOpenStatistics = { open(Screen.Statistics) },
+                                    onOpenAudio = { open(Screen.Audio) },
+                                    onOpenLocalAudio = { open(Screen.LocalAudio) },
+                                    onOpenSmart = { open(Screen.Smart) },
+                                    onOpenTaste = { open(Screen.Taste) },
+                                )
+                                Screen.LocalAudio -> LocalAudioScreen(catalogApi, viewModel, onImportLocalAudio, ::goBack)
+                                Screen.Library -> LibraryScreen(catalogApi, libraryPath.lastOrNull(), session.profile?.id, { openLibrary(it) }, ::goBack, viewModel)
+                                Screen.ListeningHistory -> ListeningHistoryScreen(catalogApi, session.signed_in || catalog.isDemo, viewModel, ::goBack)
+                                Screen.Smart -> SmartPlaylistsScreen(catalogApi, viewModel, ::goBack)
+                                Screen.Taste -> TasteScreen(catalogApi, library.associate { it.key to it.title }, ::goBack)
+                                Screen.Statistics -> ListeningStatsScreen(catalogApi, session.signed_in || catalog.isDemo, ::goBack)
                                 Screen.Search -> SearchScreen(catalog, viewModel::playNext, viewModel::playLast, viewModel::play)
-                                Screen.Mixes -> MixesScreen(catalog) { mix -> viewModel.playRadio(mix.source, mix.tracks, 0, mix.nextOffset) }
+                                Screen.Mixes -> MixesScreen(catalog, { openLibrary(LibrarySelection.Release(it)) }) { mix ->
+                                    viewModel.playRadio(mix.source, mix.tracks, 0, mix.nextOffset)
+                                }
                                 Screen.Downloads -> DownloadsScreen(catalog, viewModel::playNext, viewModel::playLast, viewModel::play)
-                                Screen.Lyrics -> LyricsScreen(state.track, catalog, state.position, ::goBack, viewModel::seek)
+                                Screen.Lyrics -> LyricsScreen(state.track, catalog, state.position, ::goBack, viewModel::seek, catalogApi, onPickLrc)
                             }
                         }
                     }
@@ -255,6 +298,7 @@ private fun HomeScreen(
     onOpenPlayer: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenLibrary: () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val roomy = maxWidth >= 620.dp
@@ -285,6 +329,7 @@ private fun HomeScreen(
                     }
                 }
             }
+            if (signedIn) item { TextButton(onOpenLibrary) { Text("Медиатека") } }
             if (error != null) item { ErrorNotice(error) }
             if (tracks.isNotEmpty()) {
                 item {

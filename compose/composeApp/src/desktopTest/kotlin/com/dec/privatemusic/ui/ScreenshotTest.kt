@@ -98,6 +98,23 @@ class ScreenshotTest {
     }
 
     @Test
+    fun expandedCatalogAndListeningScreensRender() = runBlocking {
+        val api = DemoCatalogApi()
+        val viewModel = PlayerViewModel(DemoPlayerApi(), CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        viewModel.start()
+        try {
+            renderScreen("library-collections") { LibraryScreen(api, null, 1L, {}, {}, viewModel) }
+            renderScreen("listening-history") { ListeningHistoryScreen(api, true, viewModel, {}) }
+            renderScreen("listening-statistics") { ListeningStatsScreen(api, true, {}) }
+            renderScreen("local-audio") { LocalAudioScreen(api, viewModel, null, {}) }
+            renderScreen("smart-playlists") { SmartPlaylistsScreen(api, viewModel, {}) }
+            renderScreen("taste-settings") { TasteScreen(api, emptyMap(), {}) }
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
     fun catalogScreensRenderToPng() {
         renderScreen("profile") {
             ProfileScreen(SessionState(signed_in = true, profile = Profile(first_name = "Demo", last_name = "Listener")), null, {}, {})

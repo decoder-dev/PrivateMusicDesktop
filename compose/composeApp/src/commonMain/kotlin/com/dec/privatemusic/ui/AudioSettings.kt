@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dec.privatemusic.player.PlayerViewModel
 import com.dec.privatemusic.player.desktopOutputSelection
+import kotlin.math.roundToInt
 
 @Composable
 internal fun AudioSettingsScreen(
@@ -133,8 +134,58 @@ internal fun AudioSettingsScreen(
                         style = MaterialTheme.typography.bodyMedium)
                 }
             }
+            Column(
+                Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Обработка звука", style = MaterialTheme.typography.titleLarge)
+                ProcessingSlider("Предусиление", preferences.processing.preamp, -12f..6f, steps = 35,
+                    format = { "${it.toString().removeSuffix(".0").replace('.', ',')} дБ" }) { gain ->
+                    viewModel.updateAudioProcessing { it.copy(preamp = gain) }
+                }
+                AudioSwitch("Сжатие динамического диапазона", "Делает громкие фрагменты тише.", preferences.processing.compression) { value ->
+                    viewModel.updateAudioProcessing { it.copy(compression = value) }
+                }
+                AudioSwitch("Расширение стерео", "Расширяет стереокартину в наушниках.", preferences.processing.spatial) { value ->
+                    viewModel.updateAudioProcessing { it.copy(spatial = value) }
+                }
+                ProcessingSlider("Ширина стерео", preferences.processing.spatialIntensity, 0f..1f,
+                    steps = 19, enabled = preferences.processing.spatial,
+                    format = { "${(it * 100).roundToInt()}%" }) { width ->
+                    viewModel.updateAudioProcessing { it.copy(spatialIntensity = width) }
+                }
+            }
+            Column(
+                Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Воспроизведение", style = MaterialTheme.typography.titleLarge)
+                AudioSwitch("Высокое качество", "При наличии нескольких вариантов качество применяется со следующего трека.",
+                    preferences.high_quality) { viewModel.setPlaybackPreferences(highQuality = it) }
+                AudioSwitch("Пропускать недоступные треки", "Переходит дальше после исчерпания попыток восстановления трека.",
+                    preferences.advance_on_error) { viewModel.setPlaybackPreferences(advanceOnError = it) }
+            }
         }
     }
+}
+
+@Composable
+private fun ProcessingSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    enabled: Boolean = true,
+    format: (Float) -> String,
+    onCommit: (Float) -> Unit,
+) {
+    var draft by remember(value) { mutableFloatStateOf(value) }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, style = MaterialTheme.typography.titleMedium)
+        Text(format(draft), color = if (enabled) Highlight else TextMuted)
+    }
+    Slider(draft, { draft = it }, Modifier.fillMaxWidth().semantics { contentDescription = label },
+        enabled = enabled, valueRange = range, steps = steps, onValueChangeFinished = { onCommit(draft) })
 }
 
 @Composable

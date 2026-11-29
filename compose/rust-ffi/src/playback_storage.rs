@@ -1,4 +1,6 @@
+use pm_engine::audio::processing::AudioSettings;
 use pm_engine::controller::QueueCheckpoint;
+use pm_engine::lyrics::{parse_lrc, Lyrics};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -12,6 +14,10 @@ pub(crate) struct AudioPreferences {
     pub gapless: bool,
     pub crossfade_seconds: f64,
     pub normalization: bool,
+    pub high_quality: bool,
+    pub advance_on_error: bool,
+    pub processing: AudioSettings,
+    pub equalizer: Option<[f32; 10]>,
     pub output_device: Option<String>,
 }
 
@@ -22,6 +28,10 @@ impl Default for AudioPreferences {
             gapless: true,
             crossfade_seconds: 0.0,
             normalization: false,
+            high_quality: true,
+            advance_on_error: true,
+            processing: AudioSettings::default(),
+            equalizer: None,
             output_device: None,
         }
     }
@@ -36,12 +46,85 @@ impl AudioPreferences {
         if preferences.output_device.as_deref().is_some_and(|name| !valid_output(name)) {
             preferences.output_device = None;
         }
+        if !preferences.processing.valid() {
+            preferences.processing = AudioSettings::default();
+        }
+        preferences.equalizer = preferences.equalizer.filter(valid_equalizer);
         preferences
     }
 }
 
+pub(crate) fn valid_equalizer(gains: &[f32; 10]) -> bool {
+    gains.iter().all(|gain| (-12.0..=12.0).contains(gain))
+}
+
 pub(crate) fn valid_output(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 512 && !name.contains('\0')
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PersonalLyrics {
+    pub lyrics: Option<Lyrics>,
+    pub offset: f64,
+}
+
+const MAX_LYRICS_LENGTH: usize = 256 * 1024;
+
+pub(crate) fn imported_lrc(raw: &str) -> Result<Lyrics, String> {
+    if raw.len() > MAX_LYRICS_LENGTH {
+        return Err("LRC должен быть не больше 256 КБ.".to_owned());
+    }
+    let raw = raw.trim_start_matches('\u{feff}');
+    let offset = raw.lines().find_map(|line| {
+        let tag = line.trim().to_ascii_lowercase();
+        tag.strip_prefix("[offset:")?.strip_suffix(']')?.trim().parse::<i64>().ok()
+    }).unwrap_or_default() as f64 / 1_000.0;
+    let mut lines = parse_lrc(raw);
+    for line in &mut lines {
+        line.time += offset;
+    }
+    lines.retain(|line| line.time >= 0.0);
+    if lines.is_empty() || lines.len() > 10_000 {
+        return Err("В LRC должно быть от 1 до 10 000 строк с отметками времени.".to_owned());
+    }
+    let text = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+    Ok(Lyrics { source: "Личный LRC".to_owned(), text, lines })
+}
+
+pub(crate) fn validate_lyrics(lyrics: &Lyrics) -> bool {
+    lyrics.text.len() <= MAX_LYRICS_LENGTH
+        && lyrics.lines.len() <= 10_000
+        && lyrics.lines.iter().all(|line| line.time.is_finite() && line.time >= 0.0)
+        && lyrics.lines.windows(2).all(|pair| pair[0].time <= pair[1].time)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SmartRule {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub days: u32,
+    pub limit: u32,
+}
+
+impl SmartRule {
+    pub fn valid(&self) -> bool {
+        !self.id.is_empty() && self.id.len() <= 64 && !self.title.trim().is_empty()
+            && self.title.chars().count() <= 128 && (1..=5_000).contains(&self.limit)
+            && matches!(self.kind.as_str(), "forgotten" | "recent" | "month" | "offline")
+            && (self.kind != "forgotten" || (1..=3_650).contains(&self.days))
+    }
+}
+
+pub(crate) fn default_smart_rules() -> Vec<SmartRule> {
+    [
+        ("forgotten", "Давно не слушал", 200),
+        ("recent", "Недавно добавлено", 100),
+        ("month", "Любимые за месяц", 100),
+        ("offline", "Скачанное избранное", 1000),
+    ].into_iter().map(|(kind, title, limit)| SmartRule {
+        id: kind.into(), title: title.into(), kind: kind.into(), days: 30, limit,
+    }).collect()
 }
 
 #[derive(Serialize, Deserialize)]

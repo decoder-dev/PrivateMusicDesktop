@@ -2,16 +2,19 @@ mod playback_storage;
 #[cfg(test)]
 mod playback_tests;
 
-use playback_storage::{archive_queue, read_json, valid_output, write_json, AudioPreferences, SavedQueue};
+use playback_storage::{archive_queue, default_smart_rules, imported_lrc, read_json, valid_equalizer, valid_output, validate_lyrics, write_json, AudioPreferences, PersonalLyrics, SavedQueue, SmartRule};
 use pm_engine::app::{App, AppOptions, RadioSource};
+use pm_engine::audio::processing::AudioSettings;
 use pm_engine::audio::{output_devices, CpalSink, Sink};
+use pm_engine::lyrics::Lyrics;
 use pm_engine::queue::Repeat;
+use pm_engine::taste::Taste;
 use pm_engine::store::SecretStore;
 #[cfg(any(target_os = "android", test))]
 use pm_engine::store::MemoryStore;
 #[cfg(not(any(target_os = "android", test)))]
 use pm_engine::store::KeyringStore;
-use pm_engine::vk::{Session, Track, VkClient};
+use pm_engine::vk::{Album, Playlist, Session, Track, VkClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -24,7 +27,6 @@ struct Engine {
     app: App,
     events: Arc<Mutex<VecDeque<String>>>,
     output_device: Arc<Mutex<Option<String>>>,
-    equalizer: Option<[f32; 10]>,
     audio: AudioPreferences,
     data_dir: PathBuf,
 }
@@ -59,11 +61,47 @@ enum Command {
     CatalogMixes,
     StreamMix { mix_id: String, options: Option<String>, offset: u32 },
     Recommendations,
+    Playlists { offset: u32, count: u32 },
+    PlaylistTracks { playlist: Playlist, offset: u32, count: u32 },
+    CreatePlaylist { title: String, description: String, hidden: Option<bool> },
+    EditPlaylist { playlist: Playlist, title: String, description: String },
+    DeletePlaylist { playlist: Playlist },
+    AddToPlaylist { playlist: Playlist, track: Track },
+    RemoveFromPlaylist { playlist: Playlist, track: Track },
+    FollowedAlbums { offset: u32, count: u32 },
+    SearchAlbums { query: String, offset: u32, count: u32 },
+    AlbumTracks { album: Album, offset: u32, count: u32 },
+    FollowAlbum { album: Album, follow: bool },
+    SearchArtists { query: String, offset: u32, count: u32 },
+    ArtistTracks { id: String, offset: u32, count: u32 },
+    ArtistAlbums { id: String, offset: u32, count: u32 },
+    Friends { offset: u32, count: u32 },
+    FriendTracks { id: i64, offset: u32, count: u32 },
+    FriendPlaylists { id: i64, offset: u32, count: u32 },
+    ListeningHistory,
+    MonthPlays,
+    SmartRules,
+    SaveSmartRules { rules: Vec<SmartRule> },
+    TastePreferences,
+    SetTaste { preferences: Taste },
+    RemoveListeningHistory { track_id: String },
+    ClearListeningHistory,
+    ListeningStats { scope: String, choice: Option<String> },
+    ResetListeningStats,
+    SetUtcOffset { minutes: i32 },
     NewReleases,
     Downloads,
+    LocalAudio,
+    ImportLocalAudio { path: PathBuf, name: String },
     Download { track: Track },
     RemoveDownload { track_id: String },
     Lyrics { track: Track },
+    LyricsVersions { track: Track },
+    PersonalLyrics { track: Track },
+    SetLyricsOffset { track: Track, offset: f64 },
+    SaveLyricsVersion { track: Track, lyrics: Lyrics },
+    ImportLyrics { track: Track, raw: String },
+    ResetPersonalLyrics { track: Track },
     AddToLibrary { track: Track },
     RemoveFromLibrary { track: Track },
     SetShuffle { on: bool },
@@ -76,6 +114,8 @@ enum Command {
     AudioPreferences,
     SetTransitions { prefetch: bool, gapless: bool, crossfade_seconds: f64 },
     SetNormalization { on: bool },
+    SetPlaybackPreferences { high_quality: Option<bool>, advance_on_error: Option<bool> },
+    SetAudioProcessing { settings: AudioSettings },
     OutputDevices,
     SetOutputDevice { name: Option<String> },
 }
@@ -122,7 +162,13 @@ fn new_engine_with_data_dir(data_dir: Option<PathBuf>) -> Box<Shared> {
     controller.set_transitions(audio.prefetch, audio.prefetch && audio.gapless,
         if audio.prefetch { audio.crossfade_seconds } else { 0.0 });
     controller.set_normalization(audio.normalization);
-    Box::new(Mutex::new(Engine { app, events, output_device, equalizer: None, audio, data_dir }))
+    controller.set_high_quality(audio.high_quality);
+    controller.set_advance_on_error(audio.advance_on_error);
+    controller.set_audio_processing(audio.processing);
+    controller.set_equalizer(audio.equalizer);
+    let engine = Engine { app, events, output_device, audio, data_dir };
+    engine.apply_stored_taste();
+    Box::new(Mutex::new(engine))
 }
 
 impl Engine {
@@ -131,6 +177,37 @@ impl Engine {
             None => Some("offline".to_owned()),
             Some(session) => session.user_id.filter(|id| *id > 0).map(|id| format!("vk-{id}")),
         }
+    }
+
+    fn account_file(&self, name: &str) -> Result<PathBuf, String> {
+        let scope = self.queue_scope().ok_or_else(|| "Профиль ещё не загружен.".to_owned())?;
+        Ok(self.data_dir.join(format!("{name}-{scope}.json")))
+    }
+
+    fn taste(&self) -> Result<Taste, String> {
+        read_json(&self.account_file("taste")?).map_err(|error| format!("Не удалось открыть предпочтения: {error}"))
+    }
+
+    fn apply_stored_taste(&self) {
+        if let Ok(taste) = self.taste() {
+            let _ = self.app.controller().set_taste(taste);
+        }
+    }
+
+    fn lyrics_path(&self, track: &Track) -> Result<PathBuf, String> {
+        let scope = self.queue_scope().ok_or_else(|| "Профиль ещё не загружен.".to_owned())?;
+        Ok(self.data_dir.join("personal-lyrics").join(scope).join(format!("{}.json", track.id())))
+    }
+
+    fn read_personal_lyrics(&self, track: &Track) -> Result<PersonalLyrics, String> {
+        let Some(_) = self.queue_scope() else { return Ok(PersonalLyrics::default()) };
+        read_json(&self.lyrics_path(track)?).map_err(|error| format!("Не удалось открыть личный текст: {error}"))
+    }
+
+    fn save_personal_lyrics(&self, track: &Track, value: PersonalLyrics) -> Result<Value, String> {
+        write_json(&self.lyrics_path(track)?, &value)
+            .map_err(|error| format!("Не удалось сохранить личный текст: {error}"))?;
+        Ok(json!(value))
     }
 
     fn history_path(&self, scope: &str) -> PathBuf {
@@ -186,6 +263,18 @@ impl Engine {
         if self.audio.normalization != next.normalization {
             controller.set_normalization(next.normalization);
         }
+        if self.audio.high_quality != next.high_quality {
+            controller.set_high_quality(next.high_quality);
+        }
+        if self.audio.advance_on_error != next.advance_on_error {
+            controller.set_advance_on_error(next.advance_on_error);
+        }
+        if self.audio.processing != next.processing {
+            controller.set_audio_processing(next.processing);
+        }
+        if self.audio.equalizer != next.equalizer {
+            controller.set_equalizer(next.equalizer);
+        }
         if self.audio.output_device != next.output_device {
             *self.output_device.lock().unwrap_or_else(|poison| poison.into_inner()) = next.output_device.clone();
             controller.reopen_output();
@@ -193,6 +282,11 @@ impl Engine {
         self.audio = next;
         Ok(())
     }
+}
+
+fn encode_result<T: serde::Serialize>(value: pm_engine::Result<T>) -> Result<Value, String> {
+    let value = value.map_err(|error| error.to_string())?;
+    serde_json::to_value(value).map_err(|error| error.to_string())
 }
 
 fn command(engine: &mut Engine, raw: &str) -> String {
@@ -232,30 +326,125 @@ fn command(engine: &mut Engine, raw: &str) -> String {
                 controller.clear_upcoming();
                 Ok(())
             })?,
-            Command::SignIn { session } => app.sign_in(session),
+            Command::SignIn { session } => {
+                app.sign_in(session);
+                engine.apply_stored_taste();
+            }
             Command::SignOut => engine.edit_queue(|| {
                 app.sign_out();
                 Ok(())
             })?,
-            Command::SessionState => return serde_json::to_value(app.session_state()).map_err(|error| error.to_string()),
+            Command::SessionState => {
+                let session = controller.session();
+                if let Some(session) = session {
+                    if app.profile().is_ok() && session.user_id.is_none() {
+                        engine.apply_stored_taste();
+                    }
+                }
+                return Ok(json!(app.session_state()));
+            }
             Command::Library { offset, count } => return serde_json::to_value(app.library(offset, count).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::Search { query, offset, count } => return serde_json::to_value(app.search(&query, offset, count).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::CatalogMixes => return serde_json::to_value(app.catalog_mixes().map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::StreamMix { mix_id, options, offset } => return serde_json::to_value(app.stream_mix_at(&mix_id, options.as_deref(), offset).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::Recommendations => return serde_json::to_value(app.recommendations().map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
+            Command::Playlists { offset, count } => return encode_result(app.playlists(offset, count)),
+            Command::PlaylistTracks { playlist, offset, count } => return encode_result(app.playlist_tracks(&playlist, offset, count)),
+            Command::CreatePlaylist { title, description, hidden } => return encode_result(app.create_playlist_with_discovery(&title, &description, hidden)),
+            Command::EditPlaylist { playlist, title, description } => return encode_result(app.edit_playlist(&playlist, &title, &description)),
+            Command::DeletePlaylist { playlist } => return encode_result(app.delete_playlist(&playlist)),
+            Command::AddToPlaylist { playlist, track } => return encode_result(app.add_to_playlist(&playlist, &track)),
+            Command::RemoveFromPlaylist { playlist, track } => return encode_result(app.remove_from_playlist(&playlist, &track)),
+            Command::FollowedAlbums { offset, count } => return encode_result(app.followed_albums(offset, count)),
+            Command::SearchAlbums { query, offset, count } => return encode_result(app.search_albums(&query, offset, count)),
+            Command::AlbumTracks { album, offset, count } => return encode_result(app.album_tracks(&album, offset, count)),
+            Command::FollowAlbum { album, follow } => return encode_result(app.follow_album(&album, follow)),
+            Command::SearchArtists { query, offset, count } => return encode_result(app.search_artists(&query, offset, count)),
+            Command::ArtistTracks { id, offset, count } => return encode_result(app.artist_tracks(&id, offset, count)),
+            Command::ArtistAlbums { id, offset, count } => return encode_result(app.artist_albums(&id, offset, count)),
+            Command::Friends { offset, count } => return encode_result(app.friends(offset, count)),
+            Command::FriendTracks { id, offset, count } => return encode_result(app.friend_tracks(id, offset, count)),
+            Command::FriendPlaylists { id, offset, count } => return encode_result(app.friend_playlists(id, offset, count)),
+            Command::ListeningHistory => return Ok(json!(app.history())),
+            Command::MonthPlays => return Ok(json!(app.month_plays())),
+            Command::SmartRules => {
+                let rules: Option<Vec<SmartRule>> = read_json(&engine.account_file("smart-rules")?)
+                    .map_err(|error| format!("Не удалось открыть правила: {error}"))?;
+                return Ok(json!(rules.unwrap_or_else(default_smart_rules)));
+            }
+            Command::SaveSmartRules { rules } => {
+                let mut ids = std::collections::HashSet::new();
+                if rules.len() > 100 || !rules.iter().all(|rule| rule.valid() && ids.insert(&rule.id)) {
+                    return Err("Некорректные правила умных плейлистов.".to_owned());
+                }
+                write_json(&engine.account_file("smart-rules")?, &rules)
+                    .map_err(|error| format!("Не удалось сохранить правила: {error}"))?;
+            }
+            Command::TastePreferences => return engine.taste().map(|taste| json!(taste)),
+            Command::SetTaste { preferences } => {
+                preferences.validate().map_err(|error| error.to_string())?;
+                write_json(&engine.account_file("taste")?, &preferences)
+                    .map_err(|error| format!("Не удалось сохранить предпочтения: {error}"))?;
+                return encode_result(controller.set_taste(preferences));
+            }
+            Command::RemoveListeningHistory { track_id } => {
+                let removed = app.history_remove(&track_id).map_err(|error| error.to_string())?;
+                app.flush_history();
+                return Ok(json!(removed));
+            }
+            Command::ClearListeningHistory => {
+                app.history_clear();
+                app.flush_history();
+            }
+            Command::ListeningStats { scope, choice } => return encode_result(app.listening_stats(&scope, choice.as_deref())),
+            Command::ResetListeningStats => {
+                app.reset_listening_stats();
+                app.flush_history();
+            }
+            Command::SetUtcOffset { minutes } => return encode_result(app.set_utc_offset(minutes)),
             Command::NewReleases => return serde_json::to_value(app.new_releases().map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::Downloads => return serde_json::to_value(app.downloads()).map_err(|error| error.to_string()),
+            Command::LocalAudio => return Ok(json!(app.local_audio())),
+            Command::ImportLocalAudio { path, name } => return encode_result(app.import_local_audio(&path, &name)),
             Command::Download { track } => return serde_json::to_value(app.download(&track).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::RemoveDownload { track_id } => return serde_json::to_value(app.remove_download(&track_id).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::Lyrics { track } => return serde_json::to_value(app.lyrics(&track).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
+            Command::LyricsVersions { track } => return encode_result(app.lyrics_versions(&track)),
+            Command::PersonalLyrics { track } => return engine.read_personal_lyrics(&track).map(|entry| json!(entry)),
+            Command::SetLyricsOffset { track, offset } => {
+                if !(-30.0..=30.0).contains(&offset) {
+                    return Err("Допустимый сдвиг текста от −30 до +30 секунд.".to_owned());
+                }
+                let mut entry = engine.read_personal_lyrics(&track)?;
+                entry.offset = offset;
+                return engine.save_personal_lyrics(&track, entry);
+            }
+            Command::SaveLyricsVersion { track, lyrics } => {
+                if !validate_lyrics(&lyrics) {
+                    return Err("Некорректная версия текста.".to_owned());
+                }
+                let mut entry = engine.read_personal_lyrics(&track)?;
+                entry.lyrics = Some(lyrics);
+                return engine.save_personal_lyrics(&track, entry);
+            }
+            Command::ImportLyrics { track, raw } => {
+                let mut entry = engine.read_personal_lyrics(&track)?;
+                entry.lyrics = Some(imported_lrc(&raw)?);
+                return engine.save_personal_lyrics(&track, entry);
+            }
+            Command::ResetPersonalLyrics { track } => {
+                return engine.save_personal_lyrics(&track, PersonalLyrics::default());
+            }
             Command::AddToLibrary { track } => return serde_json::to_value(app.add_to_library(&track).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
             Command::RemoveFromLibrary { track } => app.remove_from_library(&track).map_err(|error| error.to_string())?,
             Command::SetShuffle { on } => controller.set_shuffle(on),
             Command::SetRepeat { repeat } => controller.set_repeat(repeat),
-            Command::Equalizer => return Ok(json!(engine.equalizer)),
+            Command::Equalizer => return Ok(json!(engine.audio.equalizer)),
             Command::SetEqualizer { gains } => {
-                controller.set_equalizer(gains);
-                engine.equalizer = gains;
+                if gains.as_ref().is_some_and(|values| !valid_equalizer(values)) {
+                    return Err("Допустимый уровень эквалайзера: от −12 до +12 дБ.".to_owned());
+                }
+                engine.update_audio(AudioPreferences { equalizer: gains, ..engine.audio.clone() })?;
             }
             Command::SleepTimer => {
                 let (remaining, end_of_track) = controller.sleep_timer();
@@ -274,6 +463,19 @@ fn command(engine: &mut Engine, raw: &str) -> String {
             }
             Command::SetNormalization { on } => {
                 engine.update_audio(AudioPreferences { normalization: on, ..engine.audio.clone() })?;
+            }
+            Command::SetPlaybackPreferences { high_quality, advance_on_error } => {
+                engine.update_audio(AudioPreferences {
+                    high_quality: high_quality.unwrap_or(engine.audio.high_quality),
+                    advance_on_error: advance_on_error.unwrap_or(engine.audio.advance_on_error),
+                    ..engine.audio.clone()
+                })?;
+            }
+            Command::SetAudioProcessing { settings } => {
+                if !settings.valid() {
+                    return Err("Допустимое усиление: от −12 до +6 дБ, ширина стерео: от 0 до 100%.".to_owned());
+                }
+                engine.update_audio(AudioPreferences { processing: settings, ..engine.audio.clone() })?;
             }
             Command::OutputDevices => {
                 return Ok(json!(if cfg!(target_os = "android") { Vec::new() } else { output_devices() }));

@@ -23,13 +23,13 @@ const SYNC_TOLERANCE_SECONDS: f64 = 3.0;
 const MAX_BODY: u64 = 2 * 1024 * 1024;
 const GENIUS_BODY_LIMIT: u64 = 2 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Line {
     pub time: f64,
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lyrics {
     pub source: String,
     pub text: String,

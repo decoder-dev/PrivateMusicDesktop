@@ -93,6 +93,64 @@ fn previous_queues_survive_restart_and_restore_playback_order_and_radio_while_st
 }
 
 #[test]
+fn smart_rules_and_taste_persist_with_account_scoping() {
+    let data = DataDir::new();
+    let mut first = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let defaults = send(&mut first, json!({"command":"smart_rules"}));
+    assert_eq!(defaults.as_array().unwrap().len(), 4);
+    assert_eq!(send(&mut first, json!({"command":"save_smart_rules", "rules":[]})), Value::Null);
+    assert_eq!(send(&mut first, json!({
+        "command":"set_taste","preferences":{"tracks":["7_1"],"novelty":70}
+    })), Value::Null);
+    assert!(send(&mut first, json!({
+        "command":"set_taste","preferences":{"novelty":101}
+    }))["error"].is_string());
+    drop(first);
+    let mut reopened = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    assert_eq!(send(&mut reopened, json!({"command":"smart_rules"})), json!([]));
+    let taste = send(&mut reopened, json!({"command":"taste_preferences"}));
+    assert_eq!(taste["novelty"], 70);
+    assert_eq!(taste["tracks"], json!(["7_1"]));
+    reopened.app.controller().set_session(Some(Session {
+        access_token: String::new(),
+        user_id: Some(42),
+        expires_at: None,
+        api_user_agent: String::new(),
+        refresh_cookie: String::new(),
+        web_user_agent: String::new(),
+    }));
+    assert_eq!(send(&mut reopened, json!({"command":"smart_rules"})), defaults);
+    assert_eq!(send(&mut reopened, json!({"command":"taste_preferences"}))["tracks"], json!([]));
+    assert!(send(&mut reopened, json!({"command":"listening_stats","scope":"month"}))["summary"]["is_empty"].as_bool().unwrap());
+}
+
+#[test]
+fn local_audio_and_personal_lrc_round_trip_through_native_commands() {
+    let data = DataDir::new();
+    let path = data.0.join("fixture.wav");
+    fs::write(&path, include_bytes!("../../../engine/tests/fixtures/local-audio/sample.wav")).unwrap();
+    let mut engine = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let entry = send(&mut engine, json!({"command":"import_local_audio","path":path,"name":"fixture.wav"}));
+    let track = entry["track"].clone();
+    assert_eq!(track["owner_id"], 0);
+    assert_eq!(send(&mut engine, json!({"command":"local_audio"}))[0]["track"], track);
+    let saved = send(&mut engine, json!({
+        "command":"import_lyrics","track":track,"raw":"[offset:500]\n[00:01.00][00:02.00]Строка"
+    }));
+    assert_eq!(saved["lyrics"]["lines"][0]["time"], 1.5);
+    assert_eq!(saved["lyrics"]["lines"][1]["time"], 2.5);
+    assert!(send(&mut engine, json!({"command":"import_lyrics","track":track,"raw":"недопустимый текст"}))["error"].is_string());
+    assert_eq!(send(&mut engine, json!({"command":"set_lyrics_offset","track":track,"offset":-0.5}))["offset"], -0.5);
+
+    drop(engine);
+    let mut reopened = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let stored = send(&mut reopened, json!({"command":"personal_lyrics","track":track}));
+    assert_eq!(stored["lyrics"], saved["lyrics"]);
+    assert_eq!(stored["offset"], -0.5);
+    assert_eq!(send(&mut reopened, json!({"command":"reset_personal_lyrics","track":track}))["lyrics"], Value::Null);
+}
+
+#[test]
 fn audio_preferences_round_trip_and_reject_invalid_changes() {
     let data = DataDir::new();
     {
@@ -101,6 +159,14 @@ fn audio_preferences_round_trip_and_reject_invalid_changes() {
             "command":"set_transitions", "prefetch":false, "gapless":true, "crossfade_seconds":3.5
         })), Value::Null);
         assert_eq!(send(&mut engine, json!({"command":"set_normalization", "on":true})), Value::Null);
+        assert_eq!(send(&mut engine, json!({
+            "command":"set_audio_processing", "settings":{"preamp":-3.5,"compression":true,"spatial":true,"spatialIntensity":0.6}
+        })), Value::Null);
+        assert!(send(&mut engine, json!({
+            "command":"set_audio_processing", "settings":{"preamp":12}
+        }))["error"].is_string());
+        assert_eq!(send(&mut engine, json!({"command":"set_playback_preferences","high_quality":false,"advance_on_error":false})), Value::Null);
+        assert_eq!(send(&mut engine, json!({"command":"set_equalizer","gains":[2,0,0,0,0,0,0,0,0,-1]})), Value::Null);
         assert!(send(&mut engine, json!({
             "command":"set_transitions", "prefetch":true, "gapless":false, "crossfade_seconds":10.5
         }))["error"].is_string());
@@ -109,8 +175,15 @@ fn audio_preferences_round_trip_and_reject_invalid_changes() {
 
     let mut engine = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
     let prefs = send(&mut engine, json!({"command":"audio_preferences"}));
-    assert_eq!(prefs, json!({
-        "prefetch":false, "gapless":true, "crossfade_seconds":3.5,
-        "normalization":true, "output_device":null
+    assert_eq!(prefs["prefetch"], false);
+    assert_eq!(prefs["gapless"], true);
+    assert_eq!(prefs["crossfade_seconds"], 3.5);
+    assert_eq!(prefs["normalization"], true);
+    assert_eq!(prefs["high_quality"], false);
+    assert_eq!(prefs["advance_on_error"], false);
+    assert_eq!(prefs["output_device"], Value::Null);
+    assert_eq!(prefs["processing"], json!(AudioSettings {
+        preamp: -3.5, compression: true, spatial: true, spatial_intensity: 0.6,
     }));
+    assert_eq!(send(&mut engine, json!({"command":"equalizer"})), json!([2.,0.,0.,0.,0.,0.,0.,0.,0.,-1.]));
 }

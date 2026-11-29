@@ -124,6 +124,14 @@ class PlayerViewModel(
         api.setNormalization(on)
         mutableAudio.value = api.audioPreferences()
     }
+    fun setPlaybackPreferences(highQuality: Boolean? = null, advanceOnError: Boolean? = null) = run {
+        api.setPlaybackPreferences(highQuality, advanceOnError)
+        mutableAudio.value = api.audioPreferences()
+    }
+    fun updateAudioProcessing(update: (AudioProcessing) -> AudioProcessing) = run {
+        api.setAudioProcessing(update(api.audioPreferences().processing))
+        mutableAudio.value = api.audioPreferences()
+    }
     fun refreshOutputDevices() = run { mutableOutputs.value = api.outputDevices() }
     fun setOutputDevice(name: String?) = run {
         api.setOutputDevice(name)

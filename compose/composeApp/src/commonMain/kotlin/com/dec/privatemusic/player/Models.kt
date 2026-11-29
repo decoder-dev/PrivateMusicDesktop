@@ -63,11 +63,22 @@ data class SleepTimer(
 }
 
 @Serializable
+data class AudioProcessing(
+    val preamp: Float = 0f,
+    val compression: Boolean = false,
+    val spatial: Boolean = false,
+    val spatialIntensity: Float = 0.35f,
+)
+
+@Serializable
 data class AudioPreferences(
     val prefetch: Boolean = true,
     val gapless: Boolean = true,
     val crossfade_seconds: Double = 0.0,
     val normalization: Boolean = false,
+    val high_quality: Boolean = true,
+    val advance_on_error: Boolean = true,
+    val processing: AudioProcessing = AudioProcessing(),
     val output_device: String? = null,
 )
 

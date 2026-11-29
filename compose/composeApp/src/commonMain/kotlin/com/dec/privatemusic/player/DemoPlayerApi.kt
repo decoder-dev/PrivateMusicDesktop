@@ -182,6 +182,12 @@ class DemoPlayerApi : PlayerApi {
     override fun setNormalization(on: Boolean) {
         audio = audio.copy(normalization = on)
     }
+    override fun setPlaybackPreferences(highQuality: Boolean?, advanceOnError: Boolean?) {
+        audio = audio.copy(high_quality = highQuality ?: audio.high_quality, advance_on_error = advanceOnError ?: audio.advance_on_error)
+    }
+    override fun setAudioProcessing(settings: AudioProcessing) {
+        audio = audio.copy(processing = settings)
+    }
     override fun outputDevices() = listOf("Демонстрационный выход")
     override fun setOutputDevice(name: String?) {
         audio = audio.copy(output_device = name)

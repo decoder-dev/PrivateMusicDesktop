@@ -30,6 +30,8 @@ interface PlayerApi {
     fun audioPreferences(): AudioPreferences
     fun setTransitions(prefetch: Boolean, gapless: Boolean, crossfadeSeconds: Double)
     fun setNormalization(on: Boolean)
+    fun setPlaybackPreferences(highQuality: Boolean? = null, advanceOnError: Boolean? = null)
+    fun setAudioProcessing(settings: AudioProcessing)
     fun outputDevices(): List<String>
     fun setOutputDevice(name: String?)
     suspend fun playRadio(source: JsonObject, tracks: List<Track>, index: Int, nextOffset: Int?)
@@ -44,3 +46,4 @@ expect fun platformSessionState(): SessionState
 expect fun platformCatalogApi(): CatalogApi
 internal expect val desktopOutputSelection: Boolean
 internal expect fun formatQueueHistoryDate(savedAt: Long): String
+internal expect fun platformUtcOffset(): Int
