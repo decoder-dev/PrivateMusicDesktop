@@ -92,10 +92,20 @@ impl Bridge {
         if matches!(command, Command::SessionState) {
             // Profile hydration may wait on the network. Do not hold the command mutex
             // while doing it: explicit logout and transport controls must stay responsive.
+            let _ = self.app.session_state(); // first restore temporarily locked credentials, if any
+            let hydrated_epoch = self.account_epoch();
+            if hydrated_epoch.0 != epoch.0 { return Err(pm_engine::Error::Cancelled.into()); }
+            if hydrated_epoch.1 != epoch.1 {
+                // Restore account-bound preferences before a potentially slow
+                // profile request. A known recovered ID needs this even offline.
+                let engine = self.commands.lock().map_err(|_| invalid_state())?;
+                if self.account_epoch() != hydrated_epoch { return Err(pm_engine::Error::Cancelled.into()); }
+                engine.apply_stored_taste();
+            }
             if let Some(session) = self.app.controller().session() {
                 if self.app.profile().is_ok() && session.user_id.is_none() {
                     let engine = self.commands.lock().map_err(|_| invalid_state())?;
-                    if self.account_epoch() != epoch {
+                    if self.account_epoch() != hydrated_epoch {
                         return Err(pm_engine::Error::Cancelled.into());
                     }
                     engine.apply_stored_taste();

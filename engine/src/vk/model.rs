@@ -563,7 +563,7 @@ pub fn parse_playlist(object: &Value) -> Option<Playlist> {
 
 pub fn parse_profile(object: &Value) -> Option<Profile> {
     Some(Profile {
-        id: int(object.get("id")?)?,
+        id: exact_int(object.get("id")?).filter(|id| *id > 0)?,
         first_name: text(object.get("first_name"))?,
         last_name: text(object.get("last_name")).unwrap_or_default(),
         photo_url: text(object.get("photo_200")).and_then(|u| unmask::secure_remote_url(&u)),

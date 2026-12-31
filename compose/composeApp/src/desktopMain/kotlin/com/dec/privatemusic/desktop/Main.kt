@@ -13,6 +13,7 @@ import androidx.compose.ui.input.key.KeyShortcut
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.FrameWindowScope
 import androidx.compose.ui.window.MenuBar
+import androidx.compose.ui.window.MenuBarScope
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
@@ -80,15 +81,18 @@ private fun FrameWindowScope.DesktopPlayer(api: PlayerApi, player: PlayerViewMod
         .collectAsState(DesktopPlayback())
     val owner by remember(session) { session.state.map { it.playbackKey() }.distinctUntilChanged() }
         .collectAsState(session.state.value.playbackKey())
+    fun dispatch(command: MediaCommand) {
+        val current = player.state.value
+        if (current.track == null) return
+        when (command) {
+            MediaCommand.Toggle -> player.toggle()
+            MediaCommand.Next -> if (current.can_next) player.next()
+            MediaCommand.Previous -> player.previous()
+        }
+    }
     val mediaKeys = remember(player, session) {
         DesktopMediaKeys(submit = { command, expected ->
-            if (session.state.value.playbackKey() == expected && player.state.value.track != null) {
-                when (command) {
-                    MediaCommand.Toggle -> player.toggle()
-                    MediaCommand.Next -> if (player.state.value.can_next) player.next()
-                    MediaCommand.Previous -> player.previous()
-                }
-            }
+            if (session.state.value.playbackKey() == expected) dispatch(command)
         })
     }
     LaunchedEffect(mediaKeys, owner, shown.wantsGlobalKeys) { mediaKeys.update(owner.takeIf { shown.wantsGlobalKeys }) }
@@ -96,15 +100,7 @@ private fun FrameWindowScope.DesktopPlayer(api: PlayerApi, player: PlayerViewMod
     LaunchedEffect(shown.title) { setTitle(shown.title) }
     // A native menu makes the fallback visible on Linux/macOS, or on Windows if another app owns a key.
     val isMac = remember { System.getProperty("os.name").startsWith("mac", ignoreCase = true) }
-    fun shortcut(key: Key) = KeyShortcut(key, ctrl = !isMac, meta = isMac, shift = true)
-    MenuBar {
-        Menu("Воспроизведение") {
-            Item("Воспроизведение / пауза", onClick = player::toggle,
-                enabled = shown.hasTrack, shortcut = shortcut(Key.P))
-            Item("Следующий трек", onClick = player::next, enabled = shown.canNext, shortcut = shortcut(Key.N))
-            Item("Предыдущий трек", onClick = player::previous, enabled = shown.hasTrack, shortcut = shortcut(Key.B))
-        }
-    }
+    MenuBar { DesktopPlaybackMenu({ shown }, isMac, ::dispatch) }
 
     var signingOut by remember { mutableStateOf(false) }
     var logoutError by remember { mutableStateOf(false) }
@@ -161,6 +157,19 @@ private fun FrameWindowScope.DesktopPlayer(api: PlayerApi, player: PlayerViewMod
             }
         },
     )
+}
+
+/** Read the latest state inside the native menu's own Compose composition. */
+@Composable
+internal fun MenuBarScope.DesktopPlaybackMenu(current: () -> DesktopPlayback, isMac: Boolean, dispatch: (MediaCommand) -> Unit) {
+    fun shortcut(key: Key) = KeyShortcut(key, ctrl = !isMac, meta = isMac, shift = true)
+    Menu("Воспроизведение") {
+        val shown = current()
+        Item("Воспроизведение / пауза", onClick = { dispatch(MediaCommand.Toggle) },
+            enabled = shown.hasTrack, shortcut = shortcut(Key.P))
+        Item("Следующий трек", onClick = { dispatch(MediaCommand.Next) }, enabled = shown.canNext, shortcut = shortcut(Key.N))
+        Item("Предыдущий трек", onClick = { dispatch(MediaCommand.Previous) }, enabled = shown.hasTrack, shortcut = shortcut(Key.B))
+    }
 }
 
 private val audioExtensions = setOf("mp3", "m4a", "aac", "wav", "flac")

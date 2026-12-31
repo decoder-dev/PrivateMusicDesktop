@@ -13,7 +13,7 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit.SECONDS
 import javax.swing.JFrame
 import kotlin.concurrent.thread
-import kotlin.test.Test
+import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -21,9 +21,10 @@ import org.junit.Assume.assumeTrue
 
 /** Run with -Dpm.desktop.windowSmoke=1 under a real/virtual X display. No network or audio required. */
 class DesktopWindowTest {
-    @Test fun shippedWindowRespondsToKeyboardAndReflectsTheNewTrackAndPauseState() {
-        assumeTrue(System.getProperty("pm.desktop.windowSmoke") == "1" &&
-            System.getProperty("os.name").startsWith("Linux") && !GraphicsEnvironment.isHeadless())
+    @Test(timeout = 90_000) fun shippedWindowRespondsToKeyboardAndReflectsTheNewTrackAndPauseState() {
+        assumeTrue(System.getProperty("pm.desktop.windowSmoke") == "1")
+        assertTrue(System.getProperty("os.name").startsWith("Linux") && !GraphicsEnvironment.isHeadless(),
+            "An explicitly requested Linux window smoke requires a usable X display.")
         val oldDemo = System.getProperty("pm.compose.demo")
         System.setProperty("pm.compose.demo", "1")
         val fake = DemoPlayerApi()
@@ -37,8 +38,8 @@ class DesktopWindowTest {
                 waitFor { edt { frame()?.title?.contains("Fixture A") == true && frame()?.jMenuBar != null } }
                 val robot = Robot().apply { autoDelay = 35 }
                 edt { frame()!!.apply { toFront(); requestFocus() } }
-                // Bare letters and spaces are not global shortcuts (e.g. while typing a search query).
-                robot.keyPress(KeyEvent.VK_N); robot.keyRelease(KeyEvent.VK_N)
+                // A bare letter must reach the text field rather than act as a transport shortcut.
+                robot.keyPress(KeyEvent.VK_N); robot.keyRelease(KeyEvent.VK_N); robot.waitForIdle()
                 edt { assertTrue(frame()!!.title.contains("Fixture A")) }
                 fun shortcut(key: Int) {
                     robot.keyPress(KeyEvent.VK_CONTROL); robot.keyPress(KeyEvent.VK_SHIFT)
@@ -63,6 +64,7 @@ class DesktopWindowTest {
         try {
             launchDesktop({ fake }, exitOnClose = false)
             checked.get(5, SECONDS)
+            println("DESKTOP_WINDOW_SMOKE_OK: next, pause, previous, title, clean window close")
         } finally {
             if (oldDemo == null) System.clearProperty("pm.compose.demo") else System.setProperty("pm.compose.demo", oldDemo)
         }

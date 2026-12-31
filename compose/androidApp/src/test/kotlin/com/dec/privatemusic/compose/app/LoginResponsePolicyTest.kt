@@ -6,6 +6,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LoginResponsePolicyTest {
+    @Test fun onlyAnExactPositiveIdentityMaySelectAnAccountScope() {
+        assertEquals(42L, exactLoginUserId(42))
+        assertEquals(42L, exactLoginUserId("42"))
+        for (invalid in listOf(42.6, 0, -9L, "9223372036854775808", null)) assertNull(exactLoginUserId(invalid))
+    }
+
     @Test fun serverDelaysAreNotShortenedOrRoundedDownToAShortLocalRetry() {
         val wall = Instant.parse("2026-03-07T19:00:00Z").toEpochMilli()
         assertEquals(120_500L, loginRetryDeadline("120", wall, 500, 60_000))

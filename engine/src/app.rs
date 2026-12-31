@@ -255,7 +255,8 @@ impl App {
             app.controller.set_offline(store.clone());
         }
         match app.store.load() {
-            Ok(Some(session)) => {
+            Ok(Some(mut session)) => {
+                session.user_id = session.user_id.filter(|id| *id > 0);
                 if session.user_id.is_some() {
                     app.history.set_account(session.user_id);
                 }
@@ -435,6 +436,7 @@ impl Core {
 
     /// Принимает новый сеанс (только что вошедший в систему или только что обновленный).
     pub fn sign_in(&self, mut session: Session) {
+        session.user_id = session.user_id.filter(|id| *id > 0);
         let mut generation = Self::lock(&self.generation);
         *generation += 1;
         self.controller.client().cancel_pending();
@@ -496,7 +498,7 @@ impl Core {
 
     /// Повторите временную ошибку учетных данных OS без замены поставщика.
     pub fn retry_session_storage(&self) {
-        let generation = Self::lock(&self.generation);
+        let mut generation = Self::lock(&self.generation);
         if !self.store.is_durable() { return; }
         if let Some(session) = self.controller.session() {
             *Self::lock(&self.persistent) = self.store.save(&session).is_ok();
@@ -508,7 +510,13 @@ impl Core {
                 return;
             }
             if let Ok(session) = self.store.load() {
-                if let Some(session) = session {
+                if let Some(mut session) = session {
+                    session.user_id = session.user_id.filter(|id| *id > 0);
+                    // Recovering a locked store changes the active account just
+                    // like an explicit sign-in. Offline commands admitted before
+                    // restoration must not run in that account's named scope.
+                    *generation += 1;
+                    self.controller.client().cancel_pending();
                     self.history.set_account(session.user_id);
                     self.controller.set_session(Some(session));
                 }

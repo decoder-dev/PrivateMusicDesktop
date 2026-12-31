@@ -35,6 +35,14 @@ internal class LoginCooldown {
 
 internal class LoginStopped(val reason: LoginRefusal, val retry: String? = null) : IOException("Sign-in request stopped")
 
+/** An uncertain identity must stay unknown until a valid profile is hydrated. */
+internal fun exactLoginUserId(value: Any?): Long? = when (value) {
+    is Long -> value
+    is Int -> value.toLong()
+    is String -> value.trim().toLongOrNull()
+    else -> null
+}?.takeIf { it > 0 }
+
 /** Decisions only restrict the original request. Never refresh, solve a challenge, or change identity here. */
 internal fun loginRefusal(status: Int, code: Int? = null, type: String? = null): LoginRefusal? = when {
     status == 429 || code in setOf(6, 9, 29) -> LoginRefusal.THROTTLED

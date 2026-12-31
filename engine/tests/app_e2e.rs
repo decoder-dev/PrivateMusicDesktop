@@ -288,8 +288,12 @@ fn transient_credential_failure_can_recover_without_restarting_or_losing_the_ses
     let data=Arc::new(MemoryStore::default());data.save(&session("remembered-token-1234")).unwrap();
     let fail=Arc::new(AtomicBool::new(true));
     let app=App::new(VkClient::with_base(&api.base).unwrap(),||Ok(Box::new(SimulatedSink::new(44100,2,1.0)) as Box<dyn Sink>),Box::new(Flaky{data:data.clone(),fail:fail.clone()}), |_|{},AppOptions{watch_network:false,..AppOptions::default()});
+    let offline_epoch = app.session_generation();
+    assert!(!app.session_state().signed_in);
     fail.store(false,Ordering::SeqCst);
     assert!(app.session_state().signed_in);
+    assert_eq!(app.with_session_generation(offline_epoch, || ()), Err(Error::Cancelled));
+    assert_eq!(app.controller().session().unwrap().user_id, Some(7));
     fail.store(true,Ordering::SeqCst);app.sign_in(session("new-token-123456789"));
     assert!(!app.session_state().persistent);
     fail.store(false,Ordering::SeqCst);

@@ -231,7 +231,7 @@ fn decode(body: &Value, cookies: String, web_user_agent: &str, now: i64) -> Resu
     });
     Ok(Session {
         access_token: token.to_string(),
-        user_id: data.get("user_id").and_then(int),
+        user_id: data.get("user_id").and_then(super::model::exact_int).filter(|id| *id > 0),
         expires_at,
         api_user_agent: API_USER_AGENT.to_string(),
         refresh_cookie: cookies,
@@ -288,6 +288,16 @@ mod tests {
         assert_eq!(s.expires_at, Some(4_600));
         let s = decode(&ok(0), "a=b".into(), "ua", 1_000).unwrap();
         assert_eq!(s.expires_at, None);
+    }
+
+    #[test]
+    fn account_identity_must_be_a_positive_exact_integer() {
+        for id in [json!(42.6), json!(0), json!(-9), json!("9223372036854775808"), json!(null)] {
+            let body = json!({"type":"okay","data":{"access_token":"synthetic-fixture-token","user_id":id}});
+            assert!(decode(&body, "a=b".into(), "fixture", 0).unwrap().user_id.is_none());
+            assert!(super::super::model::parse_profile(&json!({"id":id,"first_name":"fixture"})).is_none());
+        }
+        assert_eq!(super::super::model::parse_profile(&json!({"id":"42","first_name":"fixture"})).unwrap().id, 42);
     }
 
     #[test]

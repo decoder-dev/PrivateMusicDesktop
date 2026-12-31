@@ -204,7 +204,7 @@ private fun exchange(cookieHeader: String, userAgent: String): Session? {
     if (token.length < 16) return null
     return Session(
         access_token = token,
-        user_id = data.optLong("user_id").takeIf { it != 0L },
+        user_id = exactLoginUserId(data.opt("user_id")),
         expires_at = data.optLong("expires").takeIf { it > 0 }?.let { raw ->
             if (raw > 1_000_000_000) raw else System.currentTimeMillis() / 1000 + raw
         },
