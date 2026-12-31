@@ -1,3 +1,4 @@
+mod bridge;
 mod playback_storage;
 #[cfg(test)]
 mod playback_tests;
@@ -17,21 +18,20 @@ use pm_engine::store::KeyringStore;
 use pm_engine::vk::{Album, Playlist, Session, Track, VkClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use pm_engine::controller::UiEvent;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 struct Engine {
-    app: App,
-    events: Arc<Mutex<VecDeque<String>>>,
+    app: Arc<App>,
+    events: Arc<Mutex<bridge::Events>>,
     output_device: Arc<Mutex<Option<String>>>,
     audio: AudioPreferences,
     data_dir: PathBuf,
 }
-
-type Shared = Mutex<Engine>;
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -93,6 +93,8 @@ enum Command {
     Downloads,
     LocalAudio,
     ImportLocalAudio { path: PathBuf, name: String },
+    EditLocalAudioMetadata { track_id: String, title: String, artist: String, album: Option<String> },
+    DownloadDetails { track_id: String },
     Download { track: Track },
     RemoveDownload { track_id: String },
     Lyrics { track: Track },
@@ -120,36 +122,38 @@ enum Command {
     SetOutputDevice { name: Option<String> },
 }
 
-fn new_engine() -> Box<Shared> {
-    new_engine_with_data_dir(None)
+fn new_engine_with_data_dir(data_dir: Option<PathBuf>) -> Engine {
+    build_engine(data_dir, VkClient::new().expect("built-in VK endpoint"))
 }
 
-fn new_engine_with_data_dir(data_dir: Option<PathBuf>) -> Box<Shared> {
-    let events = Arc::new(Mutex::new(VecDeque::new()));
+fn build_engine(data_dir: Option<PathBuf>, client: VkClient) -> Engine {
+    let events = Arc::new(Mutex::new(bridge::Events::default()));
     let event_sink = events.clone();
-    #[cfg(not(any(target_os = "android", test)))]
-    let store: Box<dyn SecretStore> = Box::new(KeyringStore::new("PrivateMusicDesktop"));
-    #[cfg(any(target_os = "android", test))]
-    let store: Box<dyn SecretStore> = Box::<MemoryStore>::default();
     let data_dir = data_dir
         .or_else(|| std::env::var_os("PM_DATA_DIR").map(PathBuf::from))
         .or_else(|| std::env::var_os("APPDATA").map(|path| PathBuf::from(path).join("PrivateMusicDesktop")))
         .or_else(|| std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".local/share/private-music")))
         .unwrap_or_else(|| std::env::temp_dir().join("private-music"));
+    #[cfg(not(any(target_os = "android", test)))]
+    let store: Box<dyn SecretStore> = Box::new(
+        KeyringStore::new("PrivateMusicDesktop").with_logout_marker(data_dir.join("session.signed-out")),
+    );
+    #[cfg(any(target_os = "android", test))]
+    let store: Box<dyn SecretStore> = Box::<MemoryStore>::default();
     let audio = AudioPreferences::load(&data_dir.join("audio-preferences.json"));
     let output_device = Arc::new(Mutex::new(audio.output_device.clone()));
     let device_for_sink = output_device.clone();
     let app = App::new(
-        VkClient::new().expect("built-in VK endpoint"),
+        client,
         move || {
             let name = device_for_sink.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
             CpalSink::open(name.as_deref()).map(|sink| Box::new(sink) as Box<dyn Sink>)
         },
         store,
         move |event| {
-            if let Ok(raw) = serde_json::to_string(&event) {
-                event_sink.lock().unwrap_or_else(|poison| poison.into_inner()).push_back(raw);
-            }
+            let mut events = event_sink.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(event, UiEvent::SessionExpired) { events.clear(); }
+            events.push(event);
         },
         AppOptions {
             offline_dir: Some(data_dir.join("downloads")),
@@ -166,9 +170,9 @@ fn new_engine_with_data_dir(data_dir: Option<PathBuf>) -> Box<Shared> {
     controller.set_advance_on_error(audio.advance_on_error);
     controller.set_audio_processing(audio.processing);
     controller.set_equalizer(audio.equalizer);
-    let engine = Engine { app, events, output_device, audio, data_dir };
+    let engine = Engine { app: Arc::new(app), events, output_device, audio, data_dir };
     engine.apply_stored_taste();
-    Box::new(Mutex::new(engine))
+    engine
 }
 
 impl Engine {
@@ -189,9 +193,10 @@ impl Engine {
     }
 
     fn apply_stored_taste(&self) {
-        if let Ok(taste) = self.taste() {
-            let _ = self.app.controller().set_taste(taste);
-        }
+        // An unknown account, unreadable file or invalid preferences may never inherit
+        // exclusions belonging to the account that just left.
+        let taste = self.taste().ok().filter(|taste| taste.validate().is_ok()).unwrap_or_default();
+        let _ = self.app.controller().set_taste(taste);
     }
 
     fn lyrics_path(&self, track: &Track) -> Result<PathBuf, String> {
@@ -237,11 +242,10 @@ impl Engine {
         edit()?;
         if let Some((scope, checkpoint)) = previous {
             if let Err(error) = archive_queue(&self.history_path(&scope), checkpoint) {
-                let event = json!({
-                    "type": "error",
-                    "message": format!("Не удалось сохранить историю очередей: {error}"),
+                self.events.lock().unwrap_or_else(|p| p.into_inner()).push(UiEvent::Error {
+                    kind: "storage".into(),
+                    message: format!("Не удалось сохранить историю очередей: {error}"),
                 });
-                self.events.lock().unwrap_or_else(|poison| poison.into_inner()).push_back(event.to_string());
             }
         }
         Ok(())
@@ -284,342 +288,416 @@ impl Engine {
     }
 }
 
-fn encode_result<T: serde::Serialize>(value: pm_engine::Result<T>) -> Result<Value, String> {
-    let value = value.map_err(|error| error.to_string())?;
-    serde_json::to_value(value).map_err(|error| error.to_string())
+#[derive(Debug)]
+struct CommandError {
+    message: String,
+    kind: &'static str,
+    retry_after_seconds: Option<u64>,
+    vk_code: Option<i64>,
 }
 
-fn command(engine: &mut Engine, raw: &str) -> String {
-    let result = (|| -> Result<Value, String> {
-        let command: Command = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-        let app = &engine.app;
-        let controller = app.controller();
-        match command {
-            Command::PlayTracks { tracks, index } => engine.edit_queue(|| {
-                controller.play_tracks(tracks, index);
-                Ok(())
-            })?,
-            Command::PlayRadio { source, tracks, index, next_offset } => engine.edit_queue(|| {
-                app.play_radio_from(source, tracks, index, next_offset).map_err(|error| error.to_string())
-            })?,
-            Command::Toggle => controller.toggle(),
-            Command::Next => controller.next(),
-            Command::Previous => controller.previous(),
-            Command::Seek { seconds } => controller.seek(seconds),
-            Command::SetVolume { volume } => controller.set_volume(volume),
-            Command::Jump { index } => controller.jump(index),
-            Command::PlayerState => return serde_json::to_value(controller.state()).map_err(|error| error.to_string()),
-            Command::QueueSnapshot => return serde_json::to_value(controller.queue_snapshot()).map_err(|error| error.to_string()),
-            Command::QueueHistory => return engine.queue_history().map(Value::Array),
-            Command::RestoreQueue { id } => engine.restore_queue(&id)?,
-            Command::PlayNext { track } => controller.play_next(track),
-            Command::PlayLast { track } => controller.play_last(track),
-            Command::MoveUpcoming { from, to } => engine.edit_queue(|| {
-                controller.move_upcoming(from, to);
-                Ok(())
-            })?,
-            Command::RemoveFromQueue { index } => engine.edit_queue(|| {
-                controller.remove_from_queue(index);
-                Ok(())
-            })?,
-            Command::ClearUpcoming => engine.edit_queue(|| {
-                controller.clear_upcoming();
-                Ok(())
-            })?,
-            Command::SignIn { session } => {
-                app.sign_in(session);
-                engine.apply_stored_taste();
-            }
-            Command::SignOut => engine.edit_queue(|| {
-                app.sign_out();
-                Ok(())
-            })?,
-            Command::SessionState => {
-                let session = controller.session();
-                if let Some(session) = session {
-                    if app.profile().is_ok() && session.user_id.is_none() {
-                        engine.apply_stored_taste();
-                    }
-                }
-                return Ok(json!(app.session_state()));
-            }
-            Command::Library { offset, count } => return serde_json::to_value(app.library(offset, count).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::Search { query, offset, count } => return serde_json::to_value(app.search(&query, offset, count).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::CatalogMixes => return serde_json::to_value(app.catalog_mixes().map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::StreamMix { mix_id, options, offset } => return serde_json::to_value(app.stream_mix_at(&mix_id, options.as_deref(), offset).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::Recommendations => return serde_json::to_value(app.recommendations().map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::Playlists { offset, count } => return encode_result(app.playlists(offset, count)),
-            Command::PlaylistTracks { playlist, offset, count } => return encode_result(app.playlist_tracks(&playlist, offset, count)),
-            Command::CreatePlaylist { title, description, hidden } => return encode_result(app.create_playlist_with_discovery(&title, &description, hidden)),
-            Command::EditPlaylist { playlist, title, description } => return encode_result(app.edit_playlist(&playlist, &title, &description)),
-            Command::DeletePlaylist { playlist } => return encode_result(app.delete_playlist(&playlist)),
-            Command::AddToPlaylist { playlist, track } => return encode_result(app.add_to_playlist(&playlist, &track)),
-            Command::RemoveFromPlaylist { playlist, track } => return encode_result(app.remove_from_playlist(&playlist, &track)),
-            Command::FollowedAlbums { offset, count } => return encode_result(app.followed_albums(offset, count)),
-            Command::SearchAlbums { query, offset, count } => return encode_result(app.search_albums(&query, offset, count)),
-            Command::AlbumTracks { album, offset, count } => return encode_result(app.album_tracks(&album, offset, count)),
-            Command::FollowAlbum { album, follow } => return encode_result(app.follow_album(&album, follow)),
-            Command::SearchArtists { query, offset, count } => return encode_result(app.search_artists(&query, offset, count)),
-            Command::ArtistTracks { id, offset, count } => return encode_result(app.artist_tracks(&id, offset, count)),
-            Command::ArtistAlbums { id, offset, count } => return encode_result(app.artist_albums(&id, offset, count)),
-            Command::Friends { offset, count } => return encode_result(app.friends(offset, count)),
-            Command::FriendTracks { id, offset, count } => return encode_result(app.friend_tracks(id, offset, count)),
-            Command::FriendPlaylists { id, offset, count } => return encode_result(app.friend_playlists(id, offset, count)),
-            Command::ListeningHistory => return Ok(json!(app.history())),
-            Command::MonthPlays => return Ok(json!(app.month_plays())),
-            Command::SmartRules => {
-                let rules: Option<Vec<SmartRule>> = read_json(&engine.account_file("smart-rules")?)
-                    .map_err(|error| format!("Не удалось открыть правила: {error}"))?;
-                return Ok(json!(rules.unwrap_or_else(default_smart_rules)));
-            }
-            Command::SaveSmartRules { rules } => {
-                let mut ids = std::collections::HashSet::new();
-                if rules.len() > 100 || !rules.iter().all(|rule| rule.valid() && ids.insert(&rule.id)) {
-                    return Err("Некорректные правила умных плейлистов.".to_owned());
-                }
-                write_json(&engine.account_file("smart-rules")?, &rules)
-                    .map_err(|error| format!("Не удалось сохранить правила: {error}"))?;
-            }
-            Command::TastePreferences => return engine.taste().map(|taste| json!(taste)),
-            Command::SetTaste { preferences } => {
-                preferences.validate().map_err(|error| error.to_string())?;
-                write_json(&engine.account_file("taste")?, &preferences)
-                    .map_err(|error| format!("Не удалось сохранить предпочтения: {error}"))?;
-                return encode_result(controller.set_taste(preferences));
-            }
-            Command::RemoveListeningHistory { track_id } => {
-                let removed = app.history_remove(&track_id).map_err(|error| error.to_string())?;
-                app.flush_history();
-                return Ok(json!(removed));
-            }
-            Command::ClearListeningHistory => {
-                app.history_clear();
-                app.flush_history();
-            }
-            Command::ListeningStats { scope, choice } => return encode_result(app.listening_stats(&scope, choice.as_deref())),
-            Command::ResetListeningStats => {
-                app.reset_listening_stats();
-                app.flush_history();
-            }
-            Command::SetUtcOffset { minutes } => return encode_result(app.set_utc_offset(minutes)),
-            Command::NewReleases => return serde_json::to_value(app.new_releases().map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::Downloads => return serde_json::to_value(app.downloads()).map_err(|error| error.to_string()),
-            Command::LocalAudio => return Ok(json!(app.local_audio())),
-            Command::ImportLocalAudio { path, name } => return encode_result(app.import_local_audio(&path, &name)),
-            Command::Download { track } => return serde_json::to_value(app.download(&track).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::RemoveDownload { track_id } => return serde_json::to_value(app.remove_download(&track_id).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::Lyrics { track } => return serde_json::to_value(app.lyrics(&track).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::LyricsVersions { track } => return encode_result(app.lyrics_versions(&track)),
-            Command::PersonalLyrics { track } => return engine.read_personal_lyrics(&track).map(|entry| json!(entry)),
-            Command::SetLyricsOffset { track, offset } => {
-                if !(-30.0..=30.0).contains(&offset) {
-                    return Err("Допустимый сдвиг текста от −30 до +30 секунд.".to_owned());
-                }
-                let mut entry = engine.read_personal_lyrics(&track)?;
-                entry.offset = offset;
-                return engine.save_personal_lyrics(&track, entry);
-            }
-            Command::SaveLyricsVersion { track, lyrics } => {
-                if !validate_lyrics(&lyrics) {
-                    return Err("Некорректная версия текста.".to_owned());
-                }
-                let mut entry = engine.read_personal_lyrics(&track)?;
-                entry.lyrics = Some(lyrics);
-                return engine.save_personal_lyrics(&track, entry);
-            }
-            Command::ImportLyrics { track, raw } => {
-                let mut entry = engine.read_personal_lyrics(&track)?;
-                entry.lyrics = Some(imported_lrc(&raw)?);
-                return engine.save_personal_lyrics(&track, entry);
-            }
-            Command::ResetPersonalLyrics { track } => {
-                return engine.save_personal_lyrics(&track, PersonalLyrics::default());
-            }
-            Command::AddToLibrary { track } => return serde_json::to_value(app.add_to_library(&track).map_err(|error| error.to_string())?).map_err(|error| error.to_string()),
-            Command::RemoveFromLibrary { track } => app.remove_from_library(&track).map_err(|error| error.to_string())?,
-            Command::SetShuffle { on } => controller.set_shuffle(on),
-            Command::SetRepeat { repeat } => controller.set_repeat(repeat),
-            Command::Equalizer => return Ok(json!(engine.audio.equalizer)),
-            Command::SetEqualizer { gains } => {
-                if gains.as_ref().is_some_and(|values| !valid_equalizer(values)) {
-                    return Err("Допустимый уровень эквалайзера: от −12 до +12 дБ.".to_owned());
-                }
-                engine.update_audio(AudioPreferences { equalizer: gains, ..engine.audio.clone() })?;
-            }
-            Command::SleepTimer => {
-                let (remaining, end_of_track) = controller.sleep_timer();
-                return Ok(json!({ "remaining": remaining, "end_of_track": end_of_track }));
-            }
-            Command::SetSleepTimer { seconds, end_of_track } => {
-                controller.set_sleep_timer(seconds, end_of_track).map_err(|error| error.to_string())?;
-            }
-            Command::SetVisualizer { on } => controller.set_visualizer(on),
-            Command::AudioPreferences => return Ok(json!(engine.audio)),
-            Command::SetTransitions { prefetch, gapless, crossfade_seconds } => {
-                if !(0.0..=10.0).contains(&crossfade_seconds) {
-                    return Err("Допустимая длительность перехода: от 0 до 10 секунд.".to_owned());
-                }
-                engine.update_audio(AudioPreferences { prefetch, gapless, crossfade_seconds, ..engine.audio.clone() })?;
-            }
-            Command::SetNormalization { on } => {
-                engine.update_audio(AudioPreferences { normalization: on, ..engine.audio.clone() })?;
-            }
-            Command::SetPlaybackPreferences { high_quality, advance_on_error } => {
-                engine.update_audio(AudioPreferences {
-                    high_quality: high_quality.unwrap_or(engine.audio.high_quality),
-                    advance_on_error: advance_on_error.unwrap_or(engine.audio.advance_on_error),
-                    ..engine.audio.clone()
-                })?;
-            }
-            Command::SetAudioProcessing { settings } => {
-                if !settings.valid() {
-                    return Err("Допустимое усиление: от −12 до +6 дБ, ширина стерео: от 0 до 100%.".to_owned());
-                }
-                engine.update_audio(AudioPreferences { processing: settings, ..engine.audio.clone() })?;
-            }
-            Command::OutputDevices => {
-                return Ok(json!(if cfg!(target_os = "android") { Vec::new() } else { output_devices() }));
-            }
-            Command::SetOutputDevice { name } => {
-                if cfg!(target_os = "android") {
-                    return Err("На Android выводом звука управляет система.".to_owned());
-                }
-                if name.as_ref().is_some_and(|name| !valid_output(name) || !output_devices().contains(name)) {
-                    return Err("Аудиоустройство недоступно. Обновите список.".to_owned());
-                }
-                engine.update_audio(AudioPreferences { output_device: name, ..engine.audio.clone() })?;
-            }
+impl CommandError {
+    fn new(message: impl Into<String>, kind: &'static str) -> Self {
+        Self { message: message.into(), kind, retry_after_seconds: None, vk_code: None }
+    }
+    fn invalid(message: impl Into<String>) -> Self { Self::new(message, "invalid") }
+}
+
+impl From<String> for CommandError {
+    fn from(message: String) -> Self { Self::new(message, "local") }
+}
+
+impl From<serde_json::Error> for CommandError {
+    fn from(_: serde_json::Error) -> Self { Self::new("Invalid native response", "format") }
+}
+
+impl From<pm_engine::Error> for CommandError {
+    fn from(error: pm_engine::Error) -> Self {
+        let mut result = Self::new(error.to_string(), error.kind());
+        match error {
+            pm_engine::Error::RetryAfter { seconds, .. } => result.retry_after_seconds = Some(seconds),
+            pm_engine::Error::Vk { code, .. } => result.vk_code = Some(code),
+            _ => {}
         }
-        Ok(Value::Null)
-    })();
-    match result {
-        Ok(value) => value.to_string(),
-        Err(error) => json!({ "error": error }).to_string(),
+        result
     }
 }
 
+fn encode_result<T: serde::Serialize>(value: pm_engine::Result<T>) -> Result<Value, CommandError> {
+    Ok(serde_json::to_value(value?)?)
+}
+
+// These operations do not change playback, auth, local settings or files. Let catalog
+// IO run independently of player controls; stale completions are discarded by Bridge.
+fn read_command(app: &App, command: &Command) -> Option<Result<Value, CommandError>> {
+    let answer = match command {
+        Command::PlayerState => Ok(json!(app.controller().state())),
+        Command::QueueSnapshot => Ok(json!(app.controller().queue_snapshot())),
+        Command::DownloadDetails { track_id } => Ok(json!(app.download_details(track_id))),
+        Command::Library { offset, count } => encode_result(app.library(*offset, *count)),
+        Command::Search { query, offset, count } => encode_result(app.search(query, *offset, *count)),
+        Command::Playlists { offset, count } => encode_result(app.playlists(*offset, *count)),
+        Command::PlaylistTracks { playlist, offset, count } => encode_result(app.playlist_tracks(playlist, *offset, *count)),
+        Command::FollowedAlbums { offset, count } => encode_result(app.followed_albums(*offset, *count)),
+        Command::SearchAlbums { query, offset, count } => encode_result(app.search_albums(query, *offset, *count)),
+        Command::AlbumTracks { album, offset, count } => encode_result(app.album_tracks(album, *offset, *count)),
+        Command::SearchArtists { query, offset, count } => encode_result(app.search_artists(query, *offset, *count)),
+        Command::ArtistTracks { id, offset, count } => encode_result(app.artist_tracks(id, *offset, *count)),
+        Command::ArtistAlbums { id, offset, count } => encode_result(app.artist_albums(id, *offset, *count)),
+        Command::Friends { offset, count } => encode_result(app.friends(*offset, *count)),
+        Command::FriendTracks { id, offset, count } => encode_result(app.friend_tracks(*id, *offset, *count)),
+        Command::FriendPlaylists { id, offset, count } => encode_result(app.friend_playlists(*id, *offset, *count)),
+        Command::CatalogMixes => encode_result(app.catalog_mixes()),
+        Command::StreamMix { mix_id, options, offset } => encode_result(app.stream_mix_at(mix_id, options.as_deref(), *offset)),
+        Command::NewReleases => encode_result(app.new_releases()),
+        Command::Recommendations => encode_result(app.recommendations()),
+        Command::Lyrics { track } => encode_result(app.lyrics(track)),
+        Command::LyricsVersions { track } => encode_result(app.lyrics_versions(track)),
+        _ => return None,
+    };
+    Some(answer)
+}
+
+fn dispatch(engine: &mut Engine, command: Command) -> Result<Value, CommandError> {
+    let app = &engine.app;
+    let controller = app.controller();
+    match command {
+        Command::PlayTracks { tracks, index } => engine.edit_queue(|| {
+            controller.play_tracks(tracks, index);
+            Ok(())
+        })?,
+        Command::PlayRadio { source, tracks, index, next_offset } => engine.edit_queue(|| {
+            app.play_radio_from(source, tracks, index, next_offset).map_err(|error| error.to_string())
+        })?,
+        Command::Toggle => controller.toggle(),
+        Command::Next => controller.next(),
+        Command::Previous => controller.previous(),
+        Command::Seek { seconds } => controller.seek(seconds),
+        Command::SetVolume { volume } => controller.set_volume(volume),
+        Command::Jump { index } => controller.jump(index),
+        Command::QueueHistory => return Ok(Value::Array(engine.queue_history()?)),
+        Command::RestoreQueue { id } => engine.restore_queue(&id)?,
+        Command::PlayNext { track } => controller.play_next(track),
+        Command::PlayLast { track } => controller.play_last(track),
+        Command::MoveUpcoming { from, to } => engine.edit_queue(|| {
+            controller.move_upcoming(from, to);
+            Ok(())
+        })?,
+        Command::RemoveFromQueue { index } => engine.edit_queue(|| {
+            controller.remove_from_queue(index);
+            Ok(())
+        })?,
+        Command::ClearUpcoming => engine.edit_queue(|| {
+            controller.clear_upcoming();
+            Ok(())
+        })?,
+        Command::SignIn { session } => {
+            let replacing = controller.session().is_some_and(|old| {
+                let same_account = old.user_id.is_some() && old.user_id == session.user_id;
+                let known_token_without_id = session.user_id.is_none() && old.access_token == session.access_token;
+                !same_account && !known_token_without_id
+            });
+            if replacing {
+                engine.edit_queue(|| { app.sign_in(session); Ok(()) })?;
+            } else {
+                app.sign_in(session);
+            }
+            engine.apply_stored_taste();
+        }
+        Command::SignOut => {
+            engine.edit_queue(|| { app.sign_out(); Ok(()) })?;
+            engine.apply_stored_taste();
+        }
+        Command::CreatePlaylist { title, description, hidden } => return encode_result(app.create_playlist_with_discovery(&title, &description, hidden)),
+        Command::EditPlaylist { playlist, title, description } => return encode_result(app.edit_playlist(&playlist, &title, &description)),
+        Command::DeletePlaylist { playlist } => return encode_result(app.delete_playlist(&playlist)),
+        Command::AddToPlaylist { playlist, track } => return encode_result(app.add_to_playlist(&playlist, &track)),
+        Command::RemoveFromPlaylist { playlist, track } => return encode_result(app.remove_from_playlist(&playlist, &track)),
+        Command::FollowAlbum { album, follow } => return encode_result(app.follow_album(&album, follow)),
+        Command::ListeningHistory => return Ok(json!(app.history())),
+        Command::MonthPlays => return Ok(json!(app.month_plays())),
+        Command::SmartRules => {
+            let rules: Option<Vec<SmartRule>> = read_json(&engine.account_file("smart-rules")?)
+                .map_err(|error| format!("Не удалось открыть правила: {error}"))?;
+            return Ok(json!(rules.unwrap_or_else(default_smart_rules)));
+        }
+        Command::SaveSmartRules { rules } => {
+            let mut ids = std::collections::HashSet::new();
+            if rules.len() > 100 || !rules.iter().all(|rule| rule.valid() && ids.insert(&rule.id)) {
+                return Err(CommandError::invalid("Некорректные правила умных плейлистов."));
+            }
+            write_json(&engine.account_file("smart-rules")?, &rules)
+                .map_err(|error| format!("Не удалось сохранить правила: {error}"))?;
+        }
+        Command::TastePreferences => return Ok(json!(engine.taste()?)),
+        Command::SetTaste { preferences } => {
+            preferences.validate()?;
+            write_json(&engine.account_file("taste")?, &preferences)
+                .map_err(|error| format!("Не удалось сохранить предпочтения: {error}"))?;
+            return encode_result(controller.set_taste(preferences));
+        }
+        Command::RemoveListeningHistory { track_id } => {
+            let removed = app.history_remove(&track_id)?;
+            app.flush_history();
+            return Ok(json!(removed));
+        }
+        Command::ClearListeningHistory => {
+            app.history_clear();
+            app.flush_history();
+        }
+        Command::ListeningStats { scope, choice } => return encode_result(app.listening_stats(&scope, choice.as_deref())),
+        Command::ResetListeningStats => {
+            app.reset_listening_stats();
+            app.flush_history();
+        }
+        Command::SetUtcOffset { minutes } => return encode_result(app.set_utc_offset(minutes)),
+        Command::Downloads => return Ok(serde_json::to_value(app.downloads())?),
+        Command::LocalAudio => return Ok(json!(app.local_audio())),
+        Command::ImportLocalAudio { path, name } => return encode_result(app.import_local_audio(&path, &name)),
+        Command::EditLocalAudioMetadata { track_id, title, artist, album } => {
+            let entry = app.edit_local_audio_metadata(&track_id, &title, &artist, album.as_deref())
+                .map_err(|error| match error {
+                    pm_engine::Error::Unavailable => CommandError::new("Локальная копия недоступна. Импортируйте исходный файл ещё раз.", "unavailable"),
+                    pm_engine::Error::InvalidRequest => CommandError::invalid("Проверьте поля и выберите трек из локальных файлов."),
+                    other => other.into(),
+                })?;
+            return Ok(json!(entry));
+        }
+        Command::Download { track } => return encode_result(app.download(&track)),
+        Command::RemoveDownload { track_id } => return encode_result(app.remove_download(&track_id)),
+        Command::PersonalLyrics { track } => return Ok(json!(engine.read_personal_lyrics(&track)?)),
+        Command::SetLyricsOffset { track, offset } => {
+            if !(-30.0..=30.0).contains(&offset) {
+                return Err(CommandError::invalid("Допустимый сдвиг текста от −30 до +30 секунд."));
+            }
+            let mut entry = engine.read_personal_lyrics(&track)?;
+            entry.offset = offset;
+            return Ok(engine.save_personal_lyrics(&track, entry)?);
+        }
+        Command::SaveLyricsVersion { track, lyrics } => {
+            if !validate_lyrics(&lyrics) {
+                return Err(CommandError::invalid("Некорректная версия текста."));
+            }
+            let mut entry = engine.read_personal_lyrics(&track)?;
+            entry.lyrics = Some(lyrics);
+            return Ok(engine.save_personal_lyrics(&track, entry)?);
+        }
+        Command::ImportLyrics { track, raw } => {
+            let mut entry = engine.read_personal_lyrics(&track)?;
+            entry.lyrics = Some(imported_lrc(&raw)?);
+            return Ok(engine.save_personal_lyrics(&track, entry)?);
+        }
+        Command::ResetPersonalLyrics { track } => {
+            return Ok(engine.save_personal_lyrics(&track, PersonalLyrics::default())?);
+        }
+        Command::AddToLibrary { track } => return encode_result(app.add_to_library(&track)),
+        Command::RemoveFromLibrary { track } => app.remove_from_library(&track)?,
+        Command::SetShuffle { on } => controller.set_shuffle(on),
+        Command::SetRepeat { repeat } => controller.set_repeat(repeat),
+        Command::Equalizer => return Ok(json!(engine.audio.equalizer)),
+        Command::SetEqualizer { gains } => {
+            if gains.as_ref().is_some_and(|values| !valid_equalizer(values)) {
+                return Err(CommandError::invalid("Допустимый уровень эквалайзера: от −12 до +12 дБ."));
+            }
+            engine.update_audio(AudioPreferences { equalizer: gains, ..engine.audio.clone() })?;
+        }
+        Command::SleepTimer => {
+            let (remaining, end_of_track) = controller.sleep_timer();
+            return Ok(json!({ "remaining": remaining, "end_of_track": end_of_track }));
+        }
+        Command::SetSleepTimer { seconds, end_of_track } => {
+            controller.set_sleep_timer(seconds, end_of_track)?;
+        }
+        Command::SetVisualizer { on } => controller.set_visualizer(on),
+        Command::AudioPreferences => return Ok(json!(engine.audio)),
+        Command::SetTransitions { prefetch, gapless, crossfade_seconds } => {
+            if !(0.0..=10.0).contains(&crossfade_seconds) {
+                return Err(CommandError::invalid("Допустимая длительность перехода: от 0 до 10 секунд."));
+            }
+            engine.update_audio(AudioPreferences { prefetch, gapless, crossfade_seconds, ..engine.audio.clone() })?;
+        }
+        Command::SetNormalization { on } => {
+            engine.update_audio(AudioPreferences { normalization: on, ..engine.audio.clone() })?;
+        }
+        Command::SetPlaybackPreferences { high_quality, advance_on_error } => {
+            engine.update_audio(AudioPreferences {
+                high_quality: high_quality.unwrap_or(engine.audio.high_quality),
+                advance_on_error: advance_on_error.unwrap_or(engine.audio.advance_on_error),
+                ..engine.audio.clone()
+            })?;
+        }
+        Command::SetAudioProcessing { settings } => {
+            if !settings.valid() {
+                return Err(CommandError::invalid("Допустимое усиление: от −12 до +6 дБ, ширина стерео: от 0 до 100%."));
+            }
+            engine.update_audio(AudioPreferences { processing: settings, ..engine.audio.clone() })?;
+        }
+        Command::OutputDevices => {
+            return Ok(json!(if cfg!(target_os = "android") { Vec::new() } else { output_devices() }));
+        }
+        Command::SetOutputDevice { name } => {
+            if cfg!(target_os = "android") {
+                return Err(CommandError::invalid("На Android выводом звука управляет система."));
+            }
+            if name.as_ref().is_some_and(|name| !valid_output(name) || !output_devices().contains(name)) {
+                return Err(CommandError::invalid("Аудиоустройство недоступно. Обновите список."));
+            }
+            engine.update_audio(AudioPreferences { output_device: name, ..engine.audio.clone() })?;
+        }
+        // The read-only path is normally taken before acquiring the command lock.
+        other => return read_command(app, &other).unwrap_or_else(|| {
+            Err(CommandError::invalid("Unsupported native command"))
+        }),
+    }
+    Ok(Value::Null)
+}
+
+fn from_result(result: Result<Value, CommandError>) -> String {
+    match result {
+        Ok(value) => value.to_string(),
+        Err(error) => {
+            let mut out = json!({ "error": error.message, "kind": error.kind });
+            if let Some(seconds) = error.retry_after_seconds { out["retry_after_seconds"] = json!(seconds); }
+            if let Some(code) = error.vk_code { out["vk_code"] = json!(code); }
+            out.to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+fn command(engine: &mut Engine, raw: &str) -> String {
+    from_result(serde_json::from_str(raw).map_err(|_| CommandError::invalid("Invalid native command"))
+        .and_then(|cmd| dispatch(engine, cmd)))
+}
 fn into_c(text: String) -> *mut c_char {
     CString::new(text.replace('\0', " ")).expect("NUL was removed").into_raw()
 }
 
-unsafe fn engine_ref<'a>(pointer: *mut c_void) -> Option<&'a Shared> {
-    pointer.cast::<Shared>().as_ref()
+fn closed() -> String { from_result(Err(CommandError::new("Engine is closed", "closed"))) }
+
+fn exec_handle(id: usize, raw: &str) -> String {
+    bridge::lookup(id).map_or_else(closed, |engine| engine.command(raw))
+}
+
+fn guarded<T>(fallback: impl FnOnce() -> T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| fallback())
+}
+
+fn internal_error() -> String {
+    from_result(Err(CommandError::new("Native command failed", "internal")))
 }
 
 #[no_mangle]
 pub extern "C" fn pm_engine_new() -> *mut c_void {
-    Box::into_raw(new_engine()).cast()
+    guarded(std::ptr::null_mut, ||
+        bridge::register(new_engine_with_data_dir(None)).unwrap_or(0) as *mut c_void)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pm_engine_free(pointer: *mut c_void) {
-    if !pointer.is_null() {
-        drop(Box::from_raw(pointer.cast::<Shared>()));
-    }
+pub extern "C" fn pm_engine_free(handle: *mut c_void) {
+    guarded(|| (), || bridge::unregister(handle as usize));
+}
+
+/// # Safety
+/// `raw` must be null or a readable NUL-terminated C string for the duration of this call.
+/// The caller must free the returned string exactly once via `pm_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_command(handle: *mut c_void, raw: *const c_char) -> *mut c_char {
+    guarded(|| into_c(internal_error()), || {
+        if raw.is_null() { return into_c(from_result(Err(CommandError::invalid("Missing command")))); }
+        let result = match unsafe { CStr::from_ptr(raw) }.to_str() {
+            Ok(raw) => exec_handle(handle as usize, raw),
+            Err(_) => from_result(Err(CommandError::invalid("Invalid UTF-8 command"))),
+        };
+        into_c(result)
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pm_engine_command(pointer: *mut c_void, raw: *const c_char) -> *mut c_char {
-    let Some(engine) = engine_ref(pointer) else { return into_c(json!({"error":"engine is closed"}).to_string()) };
-    if raw.is_null() { return into_c(json!({"error":"missing command"}).to_string()) }
-    let raw = CStr::from_ptr(raw).to_string_lossy();
-    let result = command(&mut engine.lock().unwrap_or_else(|poison| poison.into_inner()), &raw);
-    into_c(result)
+pub extern "C" fn pm_engine_poll_event(handle: *mut c_void) -> *mut c_char {
+    guarded(std::ptr::null_mut, || {
+        bridge::lookup(handle as usize).and_then(|engine| engine.poll()).map_or(std::ptr::null_mut(), into_c)
+    })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pm_engine_poll_event(pointer: *mut c_void) -> *mut c_char {
-    let Some(engine) = engine_ref(pointer) else { return std::ptr::null_mut() };
-    let events = {
-        let engine = engine.lock().unwrap_or_else(|poison| poison.into_inner());
-        engine.events.clone()
-    };
-    let next = events.lock().unwrap_or_else(|poison| poison.into_inner()).pop_front();
-    next.map_or(std::ptr::null_mut(), into_c)
-}
-
+/// # Safety
+/// `pointer` must be null or a still-owned string returned by this library. Call once per result.
 #[no_mangle]
 pub unsafe extern "C" fn pm_string_free(pointer: *mut c_char) {
     if !pointer.is_null() {
-        drop(CString::from_raw(pointer));
+        drop(unsafe { CString::from_raw(pointer) });
     }
 }
-
 #[cfg(target_os = "android")]
 mod android {
-    use super::{command, new_engine_with_data_dir, Shared};
+    use super::{bridge, exec_handle, from_result, guarded, internal_error, new_engine_with_data_dir, CommandError};
     use jni::objects::{GlobalRef, JClass, JObject, JString};
     use jni::sys::{jlong, jstring};
     use jni::JNIEnv;
     use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
-    // CPAL uses this application context to query the Android audio service.
-    // Keep its JNI global reference alive for the whole process.
-    static APPLICATION_CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
-
-    fn pointer(engine: jlong) -> *mut super::c_void {
-        engine as usize as *mut super::c_void
-    }
+    // CPAL uses the Android application (not Activity) context. Hold its JNI global
+    // reference for the process; if initialization fails, do not publish a half-ready engine.
+    static APPLICATION_CONTEXT: Mutex<Option<GlobalRef>> = Mutex::new(None);
 
     #[no_mangle]
     pub extern "system" fn Java_com_dec_privatemusic_player_RustPlayerApiJni_pm_1engine_1new(
-        mut env: JNIEnv,
-        _class: JClass,
-        context: JObject,
-        data_dir: JString,
+        mut env: JNIEnv, _class: JClass, context: JObject, data_dir: JString,
     ) -> jlong {
-        APPLICATION_CONTEXT.get_or_init(|| {
-            let vm = env.get_java_vm().expect("Android Java VM");
-            let context = env.new_global_ref(context).expect("Android application context");
-            unsafe {
-                ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), context.as_obj().as_raw().cast());
-            }
-            context
-        });
-        let path: String = env.get_string(&data_dir).expect("UTF-8 data directory").into();
-        Box::into_raw(new_engine_with_data_dir(Some(PathBuf::from(path)))) as usize as jlong
+        guarded(|| 0, || {
+            let make = || -> Option<usize> {
+                let path: String = env.get_string(&data_dir).ok()?.into();
+                let path = PathBuf::from(path);
+                if !path.is_absolute() || context.is_null() { return None; }
+                let mut retained = APPLICATION_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
+                if retained.is_none() {
+                    let vm = env.get_java_vm().ok()?;
+                    let context = env.new_global_ref(context).ok()?;
+                    unsafe { ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), context.as_obj().as_raw().cast()); }
+                    *retained = Some(context);
+                }
+                drop(retained);
+                bridge::register(new_engine_with_data_dir(Some(path)))
+            };
+            make().unwrap_or(0) as jlong
+        })
+    }
+
+    fn id_of(handle: jlong) -> usize {
+        usize::try_from(handle).unwrap_or(0)
     }
 
     #[no_mangle]
-    pub unsafe extern "system" fn Java_com_dec_privatemusic_player_RustPlayerApiJni_pm_1engine_1free(
-        _env: JNIEnv,
-        _class: JClass,
-        engine: jlong,
+    pub extern "system" fn Java_com_dec_privatemusic_player_RustPlayerApiJni_pm_1engine_1free(
+        _env: JNIEnv, _class: JClass, engine: jlong,
     ) {
-        if engine != 0 {
-            drop(Box::from_raw(pointer(engine).cast::<Mutex<super::Engine>>()));
-        }
+        guarded(|| (), || bridge::unregister(id_of(engine)));
     }
 
     #[no_mangle]
-    pub unsafe extern "system" fn Java_com_dec_privatemusic_player_RustPlayerApiJni_pm_1engine_1command(
-        mut env: JNIEnv,
-        _class: JClass,
-        engine: jlong,
-        raw: JString,
+    pub extern "system" fn Java_com_dec_privatemusic_player_RustPlayerApiJni_pm_1engine_1command(
+        mut env: JNIEnv, _class: JClass, engine: jlong, raw: JString,
     ) -> jstring {
-        let raw: String = env.get_string(&raw).expect("UTF-8 command").into();
-        let engine = &*pointer(engine).cast::<Shared>();
-        let result = command(&mut engine.lock().unwrap_or_else(|poison| poison.into_inner()), &raw);
-        env.new_string(result).expect("UTF-8 response").into_raw()
+        guarded(std::ptr::null_mut, || {
+            let result = guarded(internal_error, || match env.get_string(&raw) {
+                Ok(command) => {
+                    let command: String = command.into();
+                    exec_handle(id_of(engine), &command)
+                }
+                Err(_) => from_result(Err(CommandError::invalid("Missing command"))),
+            });
+            env.new_string(result).map_or(std::ptr::null_mut(), |s| s.into_raw())
+        })
     }
 
     #[no_mangle]
-    pub unsafe extern "system" fn Java_com_dec_privatemusic_player_RustPlayerApiJni_pm_1engine_1poll_1event(
-        env: JNIEnv,
-        _class: JClass,
-        engine: jlong,
+    pub extern "system" fn Java_com_dec_privatemusic_player_RustPlayerApiJni_pm_1engine_1poll_1event(
+        env: JNIEnv, _class: JClass, engine: jlong,
     ) -> jstring {
-        let engine = &*pointer(engine).cast::<Shared>();
-        let events = {
-            let engine = engine.lock().unwrap_or_else(|poison| poison.into_inner());
-            engine.events.clone()
-        };
-        let next = events.lock().unwrap_or_else(|poison| poison.into_inner()).pop_front();
-        match next {
-            Some(raw) => env.new_string(raw).expect("UTF-8 event").into_raw(),
-            None => std::ptr::null_mut(),
-        }
+        guarded(std::ptr::null_mut, || {
+            bridge::lookup(id_of(engine)).and_then(|b| b.poll())
+                .and_then(|raw| env.new_string(raw).ok()).map_or(std::ptr::null_mut(), |s| s.into_raw())
+        })
     }
 }

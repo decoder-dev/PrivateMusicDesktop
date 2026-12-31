@@ -3,8 +3,9 @@ use pm_engine::controller::QueueCheckpoint;
 use pm_engine::lyrics::{parse_lrc, Lyrics};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,9 +171,34 @@ pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Resul
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    fs::create_dir_all(path.parent().expect("playback storage is inside the data directory"))?;
-    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&temporary, bytes)?;
-    fs::rename(temporary, path)
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| io::Error::other("missing parent directory"))?;
+    fs::create_dir_all(parent)?;
+    // Multiple engines in the same process can share a data directory. Each writer owns
+    // its staging file exclusively; readers see either the old or the complete new JSON.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (temporary, file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
+        match options.open(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(temporary); }
+    result
 }

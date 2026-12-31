@@ -12,7 +12,6 @@ permissions:
   contents: read
 jobs:
   audit:
-    if: github.event_name != 'pull_request'
     name: Rust advisories (cargo-audit)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -28,10 +27,18 @@ jobs:
       - name: Install cargo-audit
         if: steps.tool.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --version 0.22.2 --locked
-      # Known vulnerabilities fail the job; unmaintained-crate warnings (Tauri/zbus internals) do not.
-      # Accepted exceptions are in .cargo/audit.toml, each with a reason.
-      - name: Audit Cargo.lock
-        run: cargo audit
+      # Use the same non-suppressed policy for every independently resolved workspace.
+      # Compose packages the FFI workspace, not the root Tauri workspace.
+      - name: Audit root, shipped Compose engine, native core, and vendored GLib tests
+        run: |
+          set -euo pipefail
+          status=0
+          for lock in Cargo.lock compose/rust-ffi/Cargo.lock native/Cargo.lock vendor/glib/Cargo.lock; do
+            echo "::group::cargo audit $lock"
+            cargo audit --file "$lock" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
   review:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04

@@ -5,10 +5,10 @@ use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-struct DataDir(PathBuf);
+pub(super) struct DataDir(pub(super) PathBuf);
 
 impl DataDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!(
@@ -56,7 +56,7 @@ fn sample_queue() -> QueueCheckpoint {
 fn previous_queues_survive_restart_and_restore_playback_order_and_radio_while_stopped() {
     let data = DataDir::new();
     {
-        let mut engine = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+        let mut engine = new_engine_with_data_dir(Some(data.0.clone()));
         engine.app.restore_queue_checkpoint(sample_queue()).unwrap();
         assert_eq!(send(&mut engine, json!({"command":"clear_upcoming"})), Value::Null);
         assert_eq!(send(&mut engine, json!({"command":"queue_snapshot"}))["tracks"].as_array().unwrap().len(), 1);
@@ -64,7 +64,7 @@ fn previous_queues_survive_restart_and_restore_playback_order_and_radio_while_st
         assert!(!saved.contains("example.invalid"));
     }
 
-    let mut engine = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let mut engine = new_engine_with_data_dir(Some(data.0.clone()));
     let history = send(&mut engine, json!({"command":"queue_history"}));
     let id = history[0]["id"].as_str().unwrap();
     assert_eq!(history[0]["count"], 3);
@@ -95,7 +95,7 @@ fn previous_queues_survive_restart_and_restore_playback_order_and_radio_while_st
 #[test]
 fn smart_rules_and_taste_persist_with_account_scoping() {
     let data = DataDir::new();
-    let mut first = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let mut first = new_engine_with_data_dir(Some(data.0.clone()));
     let defaults = send(&mut first, json!({"command":"smart_rules"}));
     assert_eq!(defaults.as_array().unwrap().len(), 4);
     assert_eq!(send(&mut first, json!({"command":"save_smart_rules", "rules":[]})), Value::Null);
@@ -106,7 +106,7 @@ fn smart_rules_and_taste_persist_with_account_scoping() {
         "command":"set_taste","preferences":{"novelty":101}
     }))["error"].is_string());
     drop(first);
-    let mut reopened = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let mut reopened = new_engine_with_data_dir(Some(data.0.clone()));
     assert_eq!(send(&mut reopened, json!({"command":"smart_rules"})), json!([]));
     let taste = send(&mut reopened, json!({"command":"taste_preferences"}));
     assert_eq!(taste["novelty"], 70);
@@ -125,11 +125,35 @@ fn smart_rules_and_taste_persist_with_account_scoping() {
 }
 
 #[test]
+fn replacing_account_archives_the_old_queue_and_never_reuses_its_taste() {
+    let dir = DataDir::new();
+    let mut engine = new_engine_with_data_dir(Some(dir.0.clone()));
+    let login = |token, id| json!({"command":"sign_in","session":{
+        "access_token":token,"user_id":id,"api_user_agent":"fixture",
+        "web_user_agent":"fixture","refresh_cookie":""
+    }});
+    assert_eq!(send(&mut engine, login("synthetic-one", 31)), Value::Null);
+    let mut checkpoint = sample_queue();
+    checkpoint.radio = None;
+    let track = checkpoint.tracks[0].clone();
+    engine.app.restore_queue_checkpoint(checkpoint).unwrap();
+    assert_eq!(send(&mut engine, json!({"command":"set_taste","preferences":{"tracks":[track.id()]}})), Value::Null);
+    assert!(engine.app.controller().recommendations(vec![track.clone()]).is_empty());
+    // An unreadable preference file in the next account must not retain the last filter.
+    fs::write(dir.0.join("taste-vk-32.json"), "{").unwrap();
+    assert_eq!(send(&mut engine, login("synthetic-two", 32)), Value::Null);
+    let history: Vec<Value> = read_json(&dir.0.join("queue-history-vk-31.json")).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(send(&mut engine, json!({"command":"queue_history"})), json!([]));
+    assert_eq!(engine.app.controller().recommendations(vec![track]).len(), 1);
+}
+
+#[test]
 fn local_audio_and_personal_lrc_round_trip_through_native_commands() {
     let data = DataDir::new();
     let path = data.0.join("fixture.wav");
     fs::write(&path, include_bytes!("../../../engine/tests/fixtures/local-audio/sample.wav")).unwrap();
-    let mut engine = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let mut engine = new_engine_with_data_dir(Some(data.0.clone()));
     let entry = send(&mut engine, json!({"command":"import_local_audio","path":path,"name":"fixture.wav"}));
     let track = entry["track"].clone();
     assert_eq!(track["owner_id"], 0);
@@ -143,7 +167,7 @@ fn local_audio_and_personal_lrc_round_trip_through_native_commands() {
     assert_eq!(send(&mut engine, json!({"command":"set_lyrics_offset","track":track,"offset":-0.5}))["offset"], -0.5);
 
     drop(engine);
-    let mut reopened = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let mut reopened = new_engine_with_data_dir(Some(data.0.clone()));
     let stored = send(&mut reopened, json!({"command":"personal_lyrics","track":track}));
     assert_eq!(stored["lyrics"], saved["lyrics"]);
     assert_eq!(stored["offset"], -0.5);
@@ -154,7 +178,7 @@ fn local_audio_and_personal_lrc_round_trip_through_native_commands() {
 fn audio_preferences_round_trip_and_reject_invalid_changes() {
     let data = DataDir::new();
     {
-        let mut engine = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+        let mut engine = new_engine_with_data_dir(Some(data.0.clone()));
         assert_eq!(send(&mut engine, json!({
             "command":"set_transitions", "prefetch":false, "gapless":true, "crossfade_seconds":3.5
         })), Value::Null);
@@ -173,7 +197,7 @@ fn audio_preferences_round_trip_and_reject_invalid_changes() {
         assert!(send(&mut engine, json!({"command":"set_output_device", "name":""}))["error"].is_string());
     }
 
-    let mut engine = new_engine_with_data_dir(Some(data.0.clone())).into_inner().unwrap();
+    let mut engine = new_engine_with_data_dir(Some(data.0.clone()));
     let prefs = send(&mut engine, json!({"command":"audio_preferences"}));
     assert_eq!(prefs["prefetch"], false);
     assert_eq!(prefs["gapless"], true);
@@ -186,4 +210,83 @@ fn audio_preferences_round_trip_and_reject_invalid_changes() {
         preamp: -3.5, compression: true, spatial: true, spatial_intensity: 0.6,
     }));
     assert_eq!(send(&mut engine, json!({"command":"equalizer"})), json!([2.,0.,0.,0.,0.,0.,0.,0.,0.,-1.]));
+}
+
+#[test]
+fn concurrent_preference_writes_publish_only_complete_json_and_clean_staging() {
+    let dir = DataDir::new();
+    let path = dir.0.join("fixture-preferences.json");
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for n in 0..4 {
+            let path = &path;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..5 {
+                    let row = vec![n; 2048];
+                    write_json(path, &row).unwrap();
+                    let read: Vec<i32> = read_json(path).unwrap();
+                    assert_eq!(read.len(), row.len());
+                    assert!(read.iter().all(|v| *v == read[0]));
+                }
+            });
+        }
+    });
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
+fn editing_imported_labels_is_local_persistent_and_never_rewrites_the_audio() {
+    // The repository fixture is a generated test tone, not a media download.
+    let bytes = include_bytes!("../../../engine/tests/fixtures/local-audio/sample.wav");
+    let dir = DataDir::new();
+    let source = dir.0.join("original.wav");
+    fs::write(&source, bytes).unwrap();
+    let open = || build_engine(
+        Some(dir.0.clone()), VkClient::with_base("http://127.0.0.1:9").unwrap(),
+    );
+    let import = json!({"command":"import_local_audio","path":source,"name":"original.wav"});
+    let mut engine = open();
+    let before = send(&mut engine, import.clone());
+    let id = format!("0_{}", before["track"]["track_id"].as_i64().unwrap());
+    let cache = dir.0.join("downloads").join(before["file"].as_str().unwrap());
+    let details = json!({"command":"download_details","track_id":id});
+    let edit = |key: &str, title: &str, album: Option<&str>| json!({
+        "command":"edit_local_audio_metadata", "track_id":key,
+        "title":title, "artist":" Новый исполнитель ", "album":album,
+    });
+    let expected_details = json!({"format":"WAV","bytes":bytes.len(),"available":true,"added":before["added"]});
+    assert_eq!(send(&mut engine, details.clone()), expected_details);
+    assert_eq!(send(&mut engine, edit(&id, "   ", None))["kind"], "invalid");
+    assert_eq!(send(&mut engine, edit(&id, "Поле\nс переносом", None))["kind"], "invalid");
+    assert_eq!(send(&mut engine, edit(&id, &"а".repeat(501), None))["kind"], "invalid");
+    assert!(send(&mut engine, edit("7_123", "Не локальный", None))["error"].is_string());
+    assert_eq!(send(&mut engine, json!({"command":"local_audio"})), json!([before]));
+
+    let mut expected = before.clone();
+    expected["track"]["title"] = json!("Новое название");
+    expected["track"]["artist"] = json!("Новый исполнитель");
+    expected["track"]["album_title"] = json!("Локальный альбом");
+    assert_eq!(send(&mut engine, edit(&id, " Новое название ", Some(" Локальный альбом "))), expected);
+    assert_eq!(send(&mut engine, import.clone()), expected);
+    assert_eq!(send(&mut engine, json!({"command":"downloads"})), json!([]));
+    assert_eq!(send(&mut engine, json!({"command":"queue_history"})), json!([]));
+    assert_eq!(send(&mut engine, json!({"command":"listening_history"})), json!([]));
+    drop(engine);
+
+    let mut engine = open();
+    assert_eq!(send(&mut engine, json!({"command":"local_audio"})), json!([expected]));
+    assert_eq!(send(&mut engine, details.clone()), expected_details);
+    assert_eq!(fs::read(&source).unwrap(), bytes.as_slice());
+    assert_eq!(fs::read(&cache).unwrap(), bytes.as_slice());
+    expected["track"]["album_title"] = Value::Null;
+    assert_eq!(send(&mut engine, edit(&id, "Новое название", None)), expected);
+    let remove = json!({"command":"remove_download","track_id":id});
+    assert_eq!(send(&mut engine, remove.clone()), true);
+    assert_eq!(send(&mut engine, remove), false);
+    assert_eq!(send(&mut engine, details), Value::Null);
+    assert_eq!(send(&mut engine, edit(&id, "Удалён", None))["kind"], "unavailable");
+    assert!(!cache.exists());
+    assert_eq!(fs::read(&source).unwrap(), bytes.as_slice());
 }

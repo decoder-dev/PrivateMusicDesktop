@@ -87,7 +87,7 @@ compose.desktop {
 
 val cargoBuildDesktop by tasks.registering(Exec::class) {
     workingDir = rustRoot
-    commandLine("cargo", "build", "--release")
+    commandLine("cargo", "build", "--locked", "--release")
 }
 
 val packageDesktopNative by tasks.registering(Copy::class) {

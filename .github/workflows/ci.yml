@@ -57,6 +57,12 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      - name: Verify Linux keyring upgrade in a private session bus
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libsecret-tools
+          timeout 3m scripts/test-linux-keyring.sh
+
       - name: Release manifest tests
         if: runner.os == 'Linux'
         run: python3 -m unittest discover -s scripts -p test_prepare_release.py

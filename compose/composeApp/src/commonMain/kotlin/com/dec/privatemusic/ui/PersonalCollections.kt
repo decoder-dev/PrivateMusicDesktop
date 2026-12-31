@@ -26,36 +26,6 @@ private val ruleTitles = mapOf(
     "offline" to "Скачанное избранное",
 )
 
-private suspend fun loadSmartPlaylist(api: CatalogApi, rule: SmartRule): List<Track> {
-    val library = LinkedHashMap<String, Track>()
-    var offset: Int? = 0
-    while (offset != null) {
-        val requested = offset
-        val page = withContext(Dispatchers.Default) { api.library(requested) }
-        page.items.forEach { library.putIfAbsent(it.key, it) }
-        if (rule.kind == "recent" && library.size >= rule.limit) break
-        offset = page.next_offset?.takeIf { it > requested && page.items.isNotEmpty() }
-    }
-    return withContext(Dispatchers.Default) {
-        val tracks = library.values.toList()
-        when (rule.kind) {
-            "offline" -> {
-                val downloaded = api.downloads().mapTo(HashSet()) { it.track.key }
-                tracks.filter { it.key in downloaded }
-            }
-            "month" -> {
-                val plays = api.monthPlays()
-                tracks.filter { (plays[it.key] ?: 0) > 0 }.sortedByDescending { plays[it.key] ?: 0 }
-            }
-            "forgotten" -> {
-                val history = api.listeningHistory().associate { it.track.key to it.played_at }
-                val since = Clock.System.now().epochSeconds - rule.days * 86_400L
-                tracks.filter { (history[it.key] ?: 0) < since }.sortedBy { history[it.key] ?: 0 }
-            }
-            else -> tracks
-        }.take(rule.limit)
-    }
-}
 
 @Composable
 internal fun SmartPlaylistsScreen(api: CatalogApi, player: PlayerViewModel, onBack: () -> Unit) {

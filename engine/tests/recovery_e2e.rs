@@ -647,3 +647,34 @@ fn end_of_track_timer_does_not_advance_the_queue() {
     assert_eq!(rig.controller.state().track.unwrap().track_id, 1);
     assert_eq!(rig.controller.state().queue_len, 2);
 }
+
+#[test]
+fn pressing_next_joins_the_lookup_already_started_by_prefetch() {
+    // All media here are the repository's synthetic, offline calibration fixtures.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("first.wav");
+    std::fs::write(&source, include_bytes!("fixtures/local-audio/sample.wav")).unwrap();
+    std::fs::write(dir.path().join("second.mp3"), include_bytes!("fixtures/local-audio/sample.mp3")).unwrap();
+    let library = Arc::new(pm_engine::offline::OfflineStore::open(dir.path().join("library")).unwrap());
+    let first = library.import_local(pm_engine::local_audio::inspect(&source, "first.wav").unwrap()).unwrap();
+    let server = common::Server::start(dir.path().into());
+    let url = format!("{}/second.mp3", server.base);
+    let release = Arc::new(AtomicBool::new(false));
+    let blocked = release.clone();
+    let vk = FakeApi::start(move |_, _, _| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !blocked.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (200, serde_json::json!({"response":[{"owner_id":7,"id":2,"title":"Fixture 2","artist":"Test","duration":1,"url":url}]}).to_string())
+    });
+    let rig = rig(&vk.base, 0.1);
+    rig.controller.set_offline(library);
+    rig.controller.play_tracks(vec![first.track, track(2, None)], 0);
+    wait_for("the speculative lookup to begin", || vk.call_count("/method/audio.getById") == 1);
+    rig.controller.next();
+    assert_eq!(rig.controller.state().track.unwrap().track_id, 2);
+    release.store(true, Ordering::SeqCst);
+    rig.wait_state("the selected next track to play", |s| s.status == Status::Playing && s.track.as_ref().is_some_and(|t| t.track_id == 2));
+    assert_eq!(vk.call_count("/method/audio.getById"), 1, "manual selection must reuse the in-flight lookup");
+}

@@ -3,9 +3,10 @@ package com.dec.privatemusic.player
 import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.Pointer
+import java.util.concurrent.atomic.AtomicReference
 
 private interface NativeEngine : Library {
-    fun pm_engine_new(): Pointer
+    fun pm_engine_new(): Pointer?
     fun pm_engine_free(pointer: Pointer)
     fun pm_engine_command(pointer: Pointer, raw: String): Pointer?
     fun pm_engine_poll_event(pointer: Pointer): Pointer?
@@ -20,18 +21,16 @@ private val sharedTransport by lazy { JnaTransport() }
 private val sharedApi by lazy { RustPlayerApi(sharedTransport) }
 
 private class JnaTransport : RustTransport {
-    private var engine: Pointer? = JnaEngine.pm_engine_new()
+    private val engine = AtomicReference<Pointer?>(JnaEngine.pm_engine_new() ?: throw PlayerException("Could not start engine", "internal"))
 
-    @Synchronized
     override fun command(raw: String): String {
-        val pointer = engine ?: throw PlayerException("Engine is closed")
+        val pointer = engine.get() ?: throw PlayerException("Engine is closed", "closed")
         val result = JnaEngine.pm_engine_command(pointer, raw) ?: throw PlayerException("Null engine response")
         return read(result)
     }
 
-    @Synchronized
     override fun poll(): String? {
-        val pointer = engine ?: return null
+        val pointer = engine.get() ?: return null
         return JnaEngine.pm_engine_poll_event(pointer)?.let(::read)
     }
 
@@ -41,10 +40,8 @@ private class JnaTransport : RustTransport {
         JnaEngine.pm_string_free(result)
     }
 
-    @Synchronized
     override fun free() {
-        val pointer = engine ?: return
-        engine = null
+        val pointer = engine.getAndSet(null) ?: return
         JnaEngine.pm_engine_free(pointer)
     }
 }

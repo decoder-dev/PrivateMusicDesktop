@@ -21,47 +21,58 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun ListeningHistoryScreen(api: CatalogApi, signedIn: Boolean, player: PlayerViewModel, onBack: () -> Unit) {
-    var entries by remember(api) { mutableStateOf<List<ListeningEntry>>(emptyList()) }
+    var entries by remember(api, signedIn) { mutableStateOf<List<ListeningEntry>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(false) }
+    var initialized by remember(api, signedIn) { mutableStateOf(false) }
+    var loading by remember(api, signedIn) { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val tracks = remember(entries) { entries.map(ListeningEntry::track) }
     suspend fun refresh() {
-        if (!signedIn) return
+        if (!signedIn || loading) return
         loading = true
         try {
-            error = catalogAction(api::listeningHistory) { entries = it }
+            error = catalogAction(api::listeningHistory) { history ->
+                entries = history.distinctBy { it.track.key to it.played_at }
+                initialized = true
+            }
         } finally {
             loading = false
+        }
+    }
+    fun mutate(action: () -> Unit, done: () -> Unit) {
+        if (!signedIn || loading) return
+        loading = true
+        scope.launch {
+            try {
+                error = catalogAction(action) { done() }
+            } finally { loading = false }
         }
     }
     LaunchedEffect(api, signedIn) { refresh() }
     if (confirm) ConfirmListeningAction("Очистить историю прослушиваний?", "Треки исчезнут из списка. Статистика сохранится.", { confirm = false }) {
         confirm = false
-        scope.launch { error = catalogAction(api::clearListeningHistory) { entries = emptyList() } }
+        mutate(api::clearListeningHistory) { entries = emptyList() }
     }
     CatalogColumn("История прослушиваний", error, onBack) {
         if (!signedIn) item { Text("Подключите VK, чтобы сохранять историю этого аккаунта.", color = TextMuted) }
         if (signedIn) item {
             Row {
                 TextButton({ scope.launch { refresh() } }, enabled = !loading) { Text("Обновить") }
-                TextButton({ confirm = true }, enabled = entries.isNotEmpty()) { Text("Очистить историю") }
+                TextButton({ confirm = true }, enabled = !loading && entries.isNotEmpty()) { Text("Очистить историю") }
             }
         }
         if (loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        if (signedIn && !loading && error == null && entries.isEmpty()) item {
+        if (signedIn && initialized && !loading && error == null && entries.isEmpty()) item {
             EmptyState(MusicIcon.Queue, "История пока пуста", "Трек появится здесь после прослушивания части композиции.")
         }
-        itemsIndexed(entries, key = { _, item -> item.track.key }) { index, entry ->
+        if (signedIn) itemsIndexed(entries, key = { _, item -> "${item.track.key}@${item.played_at}" }) { index, entry ->
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(formatQueueHistoryDate(entry.played_at * 1_000L), color = TextMuted, style = MaterialTheme.typography.labelSmall)
                 TrackRow(entry.track, false, { player.play(tracks, index) }) {
                     TrackActions(entry.track, player::playNext, player::playLast, "Убрать из истории") {
-                        scope.launch {
-                            error = catalogAction({ api.removeListeningHistory(entry.track) }) {
-                                entries = entries.filterNot { it.track.key == entry.track.key }
-                            }
+                        mutate({ api.removeListeningHistory(entry.track) }) {
+                            entries = entries.filterNot { it.track.key == entry.track.key }
                         }
                     }
                 }
@@ -102,6 +113,7 @@ internal fun ListeningStatsScreen(api: CatalogApi, signedIn: Boolean, onBack: ()
                 }
             }
         }
+        if (signedIn && error != null) item { TextButton({ revision++ }) { Text("Повторить загрузку") } }
         if (signedIn && stats == null && error == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         stats?.let { view ->
             val choices = when (period) {

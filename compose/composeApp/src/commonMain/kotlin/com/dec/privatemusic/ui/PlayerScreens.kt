@@ -31,7 +31,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +46,9 @@ import com.dec.privatemusic.player.QueueEvent
 import com.dec.privatemusic.player.PlayerViewModel
 import com.dec.privatemusic.player.SeekGate
 import com.dec.privatemusic.player.Track
+import com.dec.privatemusic.player.hasUsableOrder
+import com.dec.privatemusic.player.supportsLongFormSkip
+import com.dec.privatemusic.player.togglePauses
 import kotlinx.coroutines.delay
 
 private val PlayerShape = RoundedCornerShape(20.dp)
@@ -61,7 +66,7 @@ internal fun MiniPlayer(
 ) {
     val track = state.track ?: return
     val open by rememberUpdatedState(onOpen)
-    val progress = if (state.duration > 0.0) (state.position / state.duration).toFloat().coerceIn(0f, 1f) else 0f
+    val progress = if (state.duration.isFinite() && state.duration > 0.0 && state.position.isFinite()) (state.position / state.duration).toFloat().coerceIn(0f, 1f) else 0f
     Column(
         Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp)
             .clip(PlayerShape).background(RaisedPanel),
@@ -96,8 +101,8 @@ internal fun MiniPlayer(
                 GlyphButton(MusicIcon.Queue, "Очередь", onQueue)
                 Row(Modifier.padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Glyph(MusicIcon.Volume, Modifier.size(18.dp), TextMuted)
-                    Slider(
-                        state.volume.coerceIn(0f, 1f),
+                    VolumeControl(
+                        state.volume,
                         onVolume,
                         Modifier.width(95.dp).semantics { contentDescription = "Громкость" },
                     )
@@ -140,7 +145,7 @@ internal fun FullPlayer(
         }
     }
     if (timerOpen) {
-        SleepTimerDialog(timer, { timerOpen = false }) { seconds, endOfTrack ->
+        SleepTimerDialog(timer, { timerOpen = false }, onExtend = { viewModel.extendSleepTimer(); timerOpen = false }) { seconds, endOfTrack ->
             viewModel.setSleepTimer(seconds, endOfTrack)
             timerOpen = false
         }
@@ -213,11 +218,16 @@ private fun PlayerDetails(
     onVisualizer: () -> Unit,
     error: String?,
 ) {
-    val library by catalog.library.collectAsState()
+    val library by catalog.libraryState.collectAsState()
     val favoriteCopies by catalog.favoriteCopies.collectAsState()
     val canFavorite by catalog.canFavorite.collectAsState()
-    val favorite = state.track?.let { track -> library.firstOrNull { it.key == track.key } ?: favoriteCopies[track.key] }
+    val favorite = state.track?.let { track ->
+        val copyKey = favoriteCopies[track.key]?.key
+        library.items.firstOrNull { it.key == track.key || it.key == copyKey }
+    }
+    val needsCheck = favorite == null && !library.complete
     val track = state.track
+    var showFavoriteCheck by remember(catalog, track?.key) { mutableStateOf(false) }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (signedIn) Spacer(Modifier.width(48.dp))
@@ -233,18 +243,45 @@ private fun PlayerDetails(
             }
             if (signedIn) GlyphButton(
                 if (favorite == null) MusicIcon.Heart else MusicIcon.HeartFilled,
-                if (favorite == null) "Добавить в мою музыку" else "Убрать из моей музыки",
-                { track?.let(catalog::toggleFavorite) },
-                enabled = track != null && track.owner_id != 0L && canFavorite,
+                when {
+                    favorite != null -> "Убрать из моей музыки"
+                    library.loading -> "Проверка медиатеки"
+                    needsCheck -> "Проверить, есть ли трек в моей музыке"
+                    else -> "Добавить в мою музыку"
+                },
+                {
+                    showFavoriteCheck = needsCheck
+                    if (needsCheck) catalog.loadAllLibrary() else track?.let(catalog::toggleFavorite)
+                },
+                enabled = track != null && track.owner_id != 0L &&
+                    (canFavorite || (needsCheck && !library.initialized && !library.loading)),
                 active = favorite != null,
             )
+        }
+        if (signedIn && showFavoriteCheck && library.error == null) {
+            val result = when {
+                favorite != null -> "Трек уже в твоей музыке."
+                library.loading -> "Проверяем медиатеку…"
+                library.complete -> "Трека нет в твоей музыке. Нажми на сердечко, чтобы добавить."
+                else -> "Пока проверена только часть медиатеки."
+            }
+            Text(result, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = TextMuted,
+                style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
         }
         if (state.status == "loading" || state.status == "buffering") {
             Text(if (state.status == "loading") "Загрузка трека" else "Буферизация",
                 color = Highlight, style = MaterialTheme.typography.labelMedium)
         }
         Spacer(Modifier.height(12.dp))
-        PositionControl(state, viewModel::seek)
+        key(track?.key, state.queue_index) {
+            PositionControl(state) { target -> viewModel.seek(target, track?.key, state.queue_index) }
+        }
+        if (state.supportsLongFormSkip) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TextButton({ viewModel.skipLongForm(-30, state) }) { Text("Назад на 30 с") }
+                TextButton({ viewModel.skipLongForm(30, state) }) { Text("Вперёд на 30 с") }
+            }
+        }
         Row(
             Modifier.padding(top = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -266,7 +303,7 @@ private fun PlayerDetails(
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             GlyphButton(if (state.volume == 0f) MusicIcon.Mute else MusicIcon.Volume,
                 if (state.volume == 0f) "Включить звук" else "Выключить звук", viewModel::toggleMute)
-            Slider(state.volume.coerceIn(0f, 1f), viewModel::setVolume,
+            VolumeControl(state.volume, viewModel::setVolume,
                 Modifier.weight(1f).semantics { contentDescription = "Громкость" })
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -298,15 +335,16 @@ private fun PlayerDetails(
                 }
             }
         }
-        val order = queue.playbackIndices
+        val order = remember(queue) { if (queue.hasUsableOrder()) queue.playbackIndices else emptyList() }
         val nextIndex = order.getOrNull(queue.currentPosition + 1)
             ?: order.firstOrNull()?.takeIf { state.repeat == "all" }
         val next = nextIndex?.let(queue.tracks::getOrNull)
-        if (queue.current != null && next != null && state.repeat != "one") {
+        if (queue.tracks.getOrNull(queue.current ?: -1)?.key == track?.key && queue.current != null && next != null && state.repeat != "one") {
             Text("Далее · ${next.title}", Modifier.padding(top = 10.dp), color = TextMuted,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (error != null) ErrorNotice(error)
+        else if (signedIn && needsCheck) library.error?.let { ErrorNotice(it) }
     }
 }
 
@@ -355,9 +393,11 @@ private fun PositionControl(state: PlayerState, onSeek: (Double) -> Unit) {
     var settle by remember { mutableIntStateOf(0) }
     val gate = remember { SeekGate(scope, onSettle = { settle += 1 }) }
     var requested by remember { mutableFloatStateOf(0f) }
-    val duration = state.duration.toFloat().coerceAtLeast(1f)
+    val duration = state.duration.toFloat().takeIf { it.isFinite() && it > 0f } ?: 1f
     gate.track(state.track?.key)
-    val position = if (settle >= 0 && gate.shouldRender(state.position)) state.position.toFloat() else requested
+    val position = if (settle >= 0 && gate.shouldRender(state.position)) {
+        state.position.toFloat().takeIf { it.isFinite() } ?: 0f
+    } else requested
     Column(Modifier.fillMaxWidth()) {
         Slider(
             value = position.coerceIn(0f, duration),
@@ -367,24 +407,36 @@ private fun PositionControl(state: PlayerState, onSeek: (Double) -> Unit) {
             },
             onValueChangeFinished = {
                 val target = requested.toDouble()
-                gate.commit(target)
-                onSeek(target)
+                if (gate.commitPreviewed(target)) onSeek(target)
             },
-            enabled = state.track != null && state.duration > 0.0,
+            enabled = state.track != null && state.duration.isFinite() && state.duration > 0.0,
             valueRange = 0f..duration,
             modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Позиция трека" },
             colors = SliderDefaults.colors(activeTrackColor = Highlight, inactiveTrackColor = Border, thumbColor = Highlight),
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(formatTime(position.toInt()), color = TextMuted, style = MaterialTheme.typography.labelMedium)
-            Text(formatTime(state.duration.toInt()), color = TextMuted, style = MaterialTheme.typography.labelMedium)
+            Text(formatTime(position.coerceIn(0f, duration).toInt()), color = TextMuted, style = MaterialTheme.typography.labelMedium)
+            Text(formatTime(state.duration.takeIf { it.isFinite() && it >= 0 }?.toInt() ?: 0),
+                color = TextMuted, style = MaterialTheme.typography.labelMedium)
         }
     }
 }
 
+/** Keep a drag local and commit once; fast sliders must not flood transport commands. */
+@Composable
+private fun VolumeControl(volume: Float, onCommit: (Float) -> Unit, modifier: Modifier) {
+    var draft by remember { mutableStateOf<Float?>(null) }
+    Slider(
+        value = draft ?: volume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f,
+        onValueChange = { draft = it },
+        onValueChangeFinished = { draft?.let(onCommit); draft = null },
+        modifier = modifier,
+    )
+}
+
 @Composable
 private fun PlayButton(state: PlayerState, onClick: () -> Unit, compact: Boolean = false) {
-    val playing = state.status == "playing"
+    val playing = state.togglePauses
     val label = if (playing) "Пауза" else "Воспроизвести"
     Button(
         onClick,
@@ -430,16 +482,19 @@ internal fun QueueScreen(
     onHistory: (() -> Unit)? = null,
 ) {
     val (tracks, current) = queue
-    val playbackOrder = queue.playbackIndices
-    val firstUpcoming = queue.currentPosition + 1
+    val valid = remember(queue) { queue.hasUsableOrder() }
+    // Never use an invalid engine slot as a list index or a destructive action target.
+    val playbackOrder = remember(queue, valid) { if (valid) queue.playbackIndices else emptyList() }
+    val firstUpcoming = if (valid) queue.currentPosition + 1 else 0
     val error by viewModel.error.collectAsState()
-    var confirmClear by remember { mutableStateOf(false) }
+    var confirmClear by remember(queue) { mutableStateOf(false) }
+    LaunchedEffect(viewModel) { viewModel.refreshQueue() }
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("Очистить следующие треки?") },
             text = { Text("Текущий трек продолжит играть. Если включён микс, очередь перестанет пополняться.") },
-            confirmButton = { TextButton({ confirmClear = false; viewModel.clearUpcoming() }) { Text("Очистить") } },
+            confirmButton = { TextButton({ confirmClear = false; viewModel.clearUpcoming(queue) }) { Text("Очистить") } },
             dismissButton = { TextButton({ confirmClear = false }) { Text("Отмена") } },
         )
     }
@@ -455,13 +510,24 @@ internal fun QueueScreen(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (onHistory != null) TextButton(onHistory) { Text("История") }
-                if (tracks.size > firstUpcoming) {
+                if (valid && tracks.size > firstUpcoming) {
                     TextButton({ confirmClear = true }) { Text("Очистить следующие") }
                 }
             }
             if (error != null) ErrorNotice(error.orEmpty())
         }
-        if (tracks.isEmpty()) {
+        if (!valid) {
+            item {
+                ErrorNotice("Не удалось прочитать порядок очереди.")
+                TextButton(viewModel::refreshQueue) { Text("Обновить очередь") }
+            }
+        } else if (tracks.isNotEmpty() && queue.currentPosition >= 0) {
+            item {
+                val previous = queue.currentPosition
+                Text("Трек ${previous + 1} из ${tracks.size} · Далее: ${tracks.size - previous - 1}",
+                    color = TextMuted, style = MaterialTheme.typography.labelMedium)
+            }
+        } else if (tracks.isEmpty()) {
             item { EmptyState(MusicIcon.Queue, "Очередь пуста", "Воспроизведи трек или микс, чтобы заполнить очередь.") }
         }
         itemsIndexed(playbackOrder) { position, index ->
@@ -474,16 +540,16 @@ internal fun QueueScreen(
                     else -> null
                 }
                 if (section != null) Text(section, color = TextMuted, style = MaterialTheme.typography.labelLarge)
-                TrackRow(track, active = index == current, onClick = { viewModel.jump(index) }) {
+                TrackRow(track, active = index == current, onClick = { viewModel.jump(index, queue) }) {
                     QueueTrackActions(
                         track.title,
                         onMoveUp = if (position > firstUpcoming) {
-                            { viewModel.moveUpcoming(index, playbackOrder[position - 1]) }
+                            { viewModel.moveUpcoming(index, playbackOrder[position - 1], queue) }
                         } else null,
                         onMoveDown = if (position >= firstUpcoming && position < playbackOrder.lastIndex) {
-                            { viewModel.moveUpcoming(index, playbackOrder[position + 1]) }
+                            { viewModel.moveUpcoming(index, playbackOrder[position + 1], queue) }
                         } else null,
-                        onRemove = { viewModel.removeFromQueue(index) },
+                        onRemove = { viewModel.removeFromQueue(index, queue) },
                     )
                 }
             }

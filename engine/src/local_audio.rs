@@ -32,7 +32,19 @@ fn text(metadata: &[MetadataRevision], key: StandardTagKey) -> Option<String> {
 pub fn inspect(path: &Path, display_name: &str) -> Result<LocalAudio> {
     let extension = Path::new(display_name).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     if !EXTENSIONS.contains(&extension.as_str()) { return Err(Error::InvalidRequest); }
-    let mut file = File::open(path).map_err(|_| Error::InvalidRequest)?;
+    // Reject non-files (e.g. a pipe) before a blocking open. Validate the
+    // selected handle again below; the path might change between the checks.
+    let selected = std::fs::metadata(path).map_err(|_| Error::InvalidRequest)?;
+    if !selected.is_file() || selected.len() == 0 || selected.len() > MAXIMUM_BYTES { return Err(Error::InvalidRequest); }
+    // A user-selected symlink to a regular file is legitimate here; unlike
+    // private cache files, a picker may also select a cloud-backed document.
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(|_| Error::InvalidRequest)?;
     let facts = file.metadata().map_err(|_| Error::InvalidRequest)?;
     let bytes = facts.len();
     if !facts.is_file() || bytes == 0 || bytes > MAXIMUM_BYTES { return Err(Error::InvalidRequest); }
@@ -134,6 +146,88 @@ mod tests {
         store.remove(&saved.track.id()).unwrap();
         assert!(source.is_file());
     }
+    #[test]
+    fn local_labels_survive_restart_and_repair_without_changing_identity_or_source() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("original.wav");
+        let bytes = wav();
+        fs::write(&source, &bytes).unwrap();
+        let cache = root.path().join("library");
+        let store = crate::offline::OfflineStore::open(&cache).unwrap();
+        let saved = store.import_local(inspect(&source, "original.wav").unwrap()).unwrap();
+        let id = saved.track.id();
+        let edited = store.update_local_metadata(&id, "  New title  ", "  A  ", Some("  Album  ")).unwrap();
+        assert_eq!((&edited.track.title[..], &edited.track.artist[..], edited.track.album_title.as_deref()), ("New title", "A", Some("Album")));
+        assert_eq!((&edited.file, edited.bytes, edited.added), (&saved.file, saved.bytes, saved.added));
+        assert_eq!(edited.track.id(), id);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read(cache.join(&edited.file)).unwrap(), bytes);
+        drop(store);
+        let store = crate::offline::OfflineStore::open(&cache).unwrap();
+        assert_eq!(store.list(), vec![edited.clone()]);
+        assert!(store.update_local_metadata(&id, " \t", "A", None).is_err());
+        assert!(store.update_local_metadata(&id, "X", "A\nB", None).is_err());
+        assert!(store.update_local_metadata(&id, &"a".repeat(501), "A", None).is_err());
+        assert!(store.update_local_metadata("0_999999", "X", "", None).is_err());
+        assert_eq!(store.list(), vec![edited.clone()]);
+        // Re-import repairs silent corruption of equal length without resetting user labels.
+        let mut changed = bytes.clone(); changed[100] = 45;
+        fs::write(cache.join(&edited.file), changed).unwrap();
+        let repaired = store.import_local(inspect(&source, "original.wav").unwrap()).unwrap();
+        assert_eq!(repaired.track, edited.track);
+        assert_eq!(fs::read(cache.join(&repaired.file)).unwrap(), bytes);
+        assert!(!cache.join(&edited.file).exists());
+        assert_eq!(store.update_local_metadata(&id, "New title", "", Some("  ")).unwrap().track.album_title, None);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn reimport_after_missing_cache_and_two_restarts_restores_user_labels() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("tone.wav");
+        let cache = root.path().join("downloads");
+        std::fs::write(&original, wav()).unwrap();
+        let store = crate::offline::OfflineStore::open(&cache).unwrap();
+        let saved = store.import_local(inspect(&original, "tone.wav").unwrap()).unwrap();
+        let id = saved.track.id();
+        let labels = store.update_local_metadata(&id, "My label", "Local artist", Some("Album")).unwrap();
+        std::fs::remove_file(cache.join(&saved.file)).unwrap();
+        drop(store);
+        let store = crate::offline::OfflineStore::open(&cache).unwrap();
+        assert!(store.list().is_empty() && !store.contains(&id));
+        assert_eq!(store.total_bytes(), 0);
+        assert!(store.address(&id).is_none());
+        // A separate import publishes a new index before the missing original returns.
+        let other = root.path().join("other.wav");
+        let mut changed = wav(); changed[100] = 1;
+        std::fs::write(&other, changed).unwrap();
+        store.import_local(inspect(&other, "other.wav").unwrap()).unwrap();
+        drop(store);
+        let store = crate::offline::OfflineStore::open(&cache).unwrap();
+        assert_eq!(store.list().len(), 1);
+        let repaired = store.import_local(inspect(&original, "renamed.wav").unwrap()).unwrap();
+        assert_eq!((repaired.track, repaired.added), (labels.track, labels.added));
+        assert_eq!(store.list().len(), 2);
+        assert!(store.contains(&id) && store.address(&id).is_some());
+    }
+
+    #[test]
+    fn failed_metadata_publication_does_not_remove_audio_or_change_labels() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("original.wav");
+        fs::write(&source, wav()).unwrap();
+        let store = crate::offline::OfflineStore::open(root.path().join("library")).unwrap();
+        let saved = store.import_local(inspect(&source, "original.wav").unwrap()).unwrap();
+        let index = store.dir().join("index.json");
+        fs::rename(&index, store.dir().join("previous-index")).unwrap();
+        fs::create_dir(&index).unwrap();
+        assert!(store.update_local_metadata(&saved.track.id(), "Unsaved", "", None).is_err());
+        assert_eq!(store.list(), vec![saved.clone()]);
+        assert_eq!(fs::read(store.dir().join(saved.file)).unwrap(), wav());
+    }
+
     #[test]
     fn invalid_files_and_vk_zero_owner_records_are_rejected() {
         let root = tempfile::tempdir().unwrap();

@@ -64,23 +64,27 @@ fun PrivateMusicApp(
     val queue by viewModel.queue.collectAsState()
     val playerError by viewModel.error.collectAsState()
     val session by sessionViewModel.state.collectAsState()
-    val catalogApi = remember(session.signed_in) { platformCatalogApi() }
-    val catalog = remember(catalogApi) { CatalogViewModel(catalogApi) }
-    var libraryPath by remember(catalogApi) { mutableStateOf<List<LibrarySelection>>(emptyList()) }
-    val library by catalog.library.collectAsState()
-    val recommendations by catalog.recommendations.collectAsState()
-    val catalogError by catalog.error.collectAsState()
+    val catalogApi = remember(session.generation, session.signed_in) { platformCatalogApi() }
+    // Platform API is often a shared singleton; account generation, not object
+    // identity, owns the catalog and any in-flight results.
+    val catalog = remember(catalogApi, session.generation, session.signed_in) { CatalogViewModel(catalogApi) }
+    var libraryPath by remember(catalog) { mutableStateOf<List<LibrarySelection>>(emptyList()) }
+    val libraryState by catalog.libraryState.collectAsState()
+    val recommendationsState by catalog.recommendationsState.collectAsState()
+    val library = libraryState.items
+    val recommendations = recommendationsState.value
     val tracks = when {
         catalog.isDemo -> library.ifEmpty { recommendations.ifEmpty { demoTracks } }
         session.signed_in -> library.ifEmpty { recommendations }
         else -> emptyList()
     }
-    var screen by remember { mutableStateOf(Screen.Home) }
-    var history by remember { mutableStateOf<List<Screen>>(emptyList()) }
+    var screen by remember(session.generation, session.signed_in) { mutableStateOf(Screen.Home) }
+    var history by remember(session.generation, session.signed_in) { mutableStateOf<List<Screen>>(emptyList()) }
 
     LaunchedEffect(viewModel) { viewModel.start(sessionViewModel::refresh) }
     LaunchedEffect(sessionViewModel) { sessionViewModel.start() }
-    LaunchedEffect(session.signed_in) { if (session.signed_in) catalog.start() }
+    LaunchedEffect(viewModel, session.signed_in, session.generation, session.profile?.id) { viewModel.bindSession(session) }
+    LaunchedEffect(catalog, session.signed_in) { if (session.signed_in) catalog.start() }
     LaunchedEffect(session.signed_in, screen) {
         if (!session.signed_in && !catalog.isDemo && screen.requiresSession()) {
             screen = Screen.Profile
@@ -157,13 +161,18 @@ fun PrivateMusicApp(
                 ) { padding ->
                     Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
                         Box(Modifier.widthIn(max = 1180.dp).fillMaxSize()) {
-                            when (screen) {
+                            key(session.generation, session.signed_in) { when (screen) {
                                 Screen.Home -> HomeScreen(
                                     state = state,
                                     signedIn = session.signed_in || catalog.isDemo,
                                     tracks = tracks,
                                     libraryShown = library.isNotEmpty(),
-                                    error = playerError ?: catalogError,
+                                    playerError = playerError,
+                                    libraryState = libraryState,
+                                    recommendationsState = recommendationsState,
+                                    onLoadMore = catalog::loadMoreLibrary,
+                                    onRefreshLibrary = catalog::refreshLibrary,
+                                    onRefreshRecommendations = catalog::refreshRecommendations,
                                     onPlay = { viewModel.play(tracks, it) },
                                     onDownload = catalog::download,
                                     onPlayNext = viewModel::playNext,
@@ -210,8 +219,18 @@ fun PrivateMusicApp(
                                     viewModel.playRadio(mix.source, mix.tracks, 0, mix.nextOffset)
                                 }
                                 Screen.Downloads -> DownloadsScreen(catalog, viewModel::playNext, viewModel::playLast, viewModel::play)
-                                Screen.Lyrics -> LyricsScreen(state.track, catalog, state.position, ::goBack, viewModel::seek, catalogApi, onPickLrc)
-                            }
+                                Screen.Lyrics -> {
+                                    val renderedTrack = state.track
+                                    val renderedIndex = state.queue_index
+                                    // A picker/line click belongs to its rendered track,
+                                    // never the track that happens to be current later.
+                                    key(renderedTrack?.key, renderedIndex) {
+                                        LyricsScreen(renderedTrack, catalog, state.position, ::goBack,
+                                            { seconds -> viewModel.seek(seconds, renderedTrack?.key, renderedIndex) },
+                                            catalogApi, onPickLrc)
+                                    }
+                                }
+                            } }
                         }
                     }
                 }
@@ -290,7 +309,12 @@ private fun HomeScreen(
     signedIn: Boolean,
     tracks: List<Track>,
     libraryShown: Boolean,
-    error: String?,
+    playerError: String?,
+    libraryState: CatalogPageState<Track>,
+    recommendationsState: CatalogLoadState<List<Track>>,
+    onLoadMore: () -> Unit,
+    onRefreshLibrary: () -> Unit,
+    onRefreshRecommendations: () -> Unit,
     onPlay: (Int) -> Unit,
     onDownload: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
@@ -330,7 +354,19 @@ private fun HomeScreen(
                 }
             }
             if (signedIn) item { TextButton(onOpenLibrary) { Text("Медиатека") } }
-            if (error != null) item { ErrorNotice(error) }
+            if (playerError != null) item { ErrorNotice(playerError) }
+            if (signedIn && libraryState.error != null) item {
+                ErrorNotice(libraryState.error)
+                TextButton(if (libraryState.initialized && libraryState.nextOffset != null) onLoadMore else onRefreshLibrary) { Text("Повторить загрузку медиатеки") }
+            }
+            if (signedIn && libraryState.loading) item { Text("Загружаем медиатеку…", color = TextMuted) }
+            if (signedIn && !libraryShown && recommendationsState.error != null) item {
+                ErrorNotice(recommendationsState.error)
+                TextButton(onRefreshRecommendations) { Text("Повторить загрузку рекомендаций") }
+            }
+            if (signedIn && !libraryShown && recommendationsState.loading) item {
+                Text("Загружаем рекомендации…", color = TextMuted)
+            }
             if (tracks.isNotEmpty()) {
                 item {
                     Text(
@@ -345,8 +381,14 @@ private fun HomeScreen(
                         TrackActions(track, onPlayNext, onPlayLast, "Скачать трек", { onDownload(track) })
                     }
                 }
-            } else if (signedIn && error == null) {
+            } else if (signedIn && libraryState.complete && recommendationsState.initialized && recommendationsState.error == null && !recommendationsState.loading) {
                 item { EmptyState(MusicIcon.Note, "Пока нет треков", "Открой поиск или выбери микс, чтобы начать слушать.") }
+            }
+            if (signedIn && libraryState.initialized && libraryState.nextOffset != null) item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Медиатека: загружено ${libraryState.items.size}, всего ${libraryState.total}", Modifier.weight(1f), color = TextMuted)
+                    TextButton(onClick = onLoadMore, enabled = !libraryState.loading) { Text("Ещё") }
+                }
             }
         }
     }

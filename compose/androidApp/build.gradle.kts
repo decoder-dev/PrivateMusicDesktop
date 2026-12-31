@@ -73,7 +73,7 @@ val nativeLibrary = rustOutput.resolve("$rustTarget/release/libprivate_music_eng
 
 tasks.register<Exec>("cargoBuildPrivateMusic") {
     workingDir = rustRoot
-    commandLine("cargo", "build", "--release", "--target", rustTarget)
+    commandLine("cargo", "build", "--locked", "--release", "--target", rustTarget)
 }
 
 tasks.register<Copy>("packagePrivateMusicJni") {

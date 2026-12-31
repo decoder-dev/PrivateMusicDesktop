@@ -13,6 +13,7 @@
 //! ничего и никогда никуда не отправляют.
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,7 @@ use std::time::Duration;
 use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
 
+use crate::store::disk;
 use crate::vk::Track;
 use crate::{Error, Result};
 
@@ -567,6 +569,12 @@ struct Inner {
     pending: Option<Pending>,
     utc_offset: i32,
     dirty: bool,
+    /// Failed snapshots remain scoped to their original account. Only the
+    /// newest snapshot for a path is needed; a later flush retries it.
+    deferred: BTreeMap<PathBuf, FileData>,
+    /// If a file could not be read/preserved, never replace it with a new,
+    /// empty account history. Keep collecting in memory for this session.
+    read_only: bool,
     clock: Box<dyn Fn() -> i64 + Send>,
 }
 
@@ -633,7 +641,7 @@ impl Inner {
 
     fn save_snapshot(&mut self) -> Option<(PathBuf, FileData)> {
         self.commit_pending();
-        if !self.dirty {
+        if !self.dirty || self.read_only {
             return None;
         }
         self.dirty = false;
@@ -644,9 +652,24 @@ impl Inner {
 
     fn save(&mut self) {
         let Some((path, data)) = self.save_snapshot() else { return };
-        if let Err(error) = write_atomic(&path, &data) {
-            log::warn!("could not save the listening history: {error}");
+        match write_atomic(&path, &data) {
+            Ok(()) => { self.deferred.remove(&path); }
+            Err(error) => {
+                self.deferred.insert(path, data);
+                log::warn!("could not save the listening history: {error}");
+            }
         }
+    }
+
+    fn restore(&mut self, mut file: FileData) {
+        file.entries.truncate(MAX_ENTRIES);
+        for entry in &mut file.entries {
+            entry.track.stream_url = None;
+        }
+        file.stats.months.retain(|key, _| valid_month_key(key));
+        file.stats.months.values_mut().for_each(Month::sanitize);
+        self.entries = file.entries;
+        self.stats = file.stats;
     }
 
     fn load(&mut self) {
@@ -655,62 +678,72 @@ impl Inner {
         self.pending = None;
         self.progress.reset();
         self.dirty = false;
+        self.read_only = false;
         let Some(path) = self.path() else { return };
-        let raw = match fs::metadata(&path) {
-            Ok(meta) if meta.len() <= MAX_FILE => fs::read(&path),
-            Ok(_) => Err(std::io::Error::other("file too large")),
-            Err(error) => Err(error),
-        };
-        let bytes = match raw {
+        if let Some(data) = self.deferred.remove(&path) {
+            // This user's in-memory snapshot is newer than the file on disk.
+            self.restore(data);
+            self.dirty = true;
+            return;
+        }
+        let bytes = match disk::read_regular_bounded(&path, MAX_FILE) {
             Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
             Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!("listening history unreadable ({error}); starting a new one");
-                    let _ = fs::rename(&path, path.with_extension("damaged.json"));
-                }
+                self.read_only = true;
+                log::warn!("listening history unreadable ({error}); leaving the existing file untouched");
                 return;
             }
         };
         match serde_json::from_slice::<FileData>(&bytes) {
-            Ok(mut file) => {
-                file.entries.truncate(MAX_ENTRIES);
-                for entry in &mut file.entries {
-                    entry.track.stream_url = None;
-                }
-                file.stats.months.retain(|key, _| valid_month_key(key));
-                file.stats.months.values_mut().for_each(Month::sanitize);
-                self.entries = file.entries;
-                self.stats = file.stats;
+            Ok(file) if file.version == VERSION => self.restore(file),
+            Ok(_) => {
+                self.read_only = true;
+                log::warn!("unsupported listening history version; leaving the existing file untouched");
             }
             Err(error) => {
-                log::warn!("listening history damaged ({error}); starting a new one");
-                let _ = fs::rename(&path, path.with_extension("damaged.json"));
+                log::warn!("listening history damaged ({error}); preserving the file");
+                if let Err(backup_error) = disk::preserve_damaged(&path, &path.with_extension("damaged.json")) {
+                    self.read_only = true;
+                    log::warn!("could not preserve the damaged history: {backup_error}");
+                }
             }
         }
     }
 }
 
 fn write_atomic(path: &Path, data: &FileData) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let bytes = serde_json::to_vec(data).map_err(std::io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, path)
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "listening history exceeds size limit"));
+    }
+    disk::write_atomic(path, &bytes)
 }
 
-fn save_history(inner: &Mutex<Inner>, writes: &Mutex<()>, write: impl FnOnce(&Path, &FileData) -> std::io::Result<()>) {
-    // Serialize writers before taking the snapshot, so an older save cannot
-    // overwrite a later flush/account change. Playback never takes this gate.
+/// Serialize writers but do encoding and disk I/O outside the playback lock.
+/// Failed writes keep a complete retryable snapshot. A newer snapshot from
+/// the same account takes precedence; different accounts never share one.
+fn save_history(
+    inner: &Mutex<Inner>,
+    writes: &Mutex<()>,
+    mut write: impl FnMut(&Path, &FileData) -> std::io::Result<()>,
+) -> bool {
     let _writer = writes.lock().unwrap_or_else(|p| p.into_inner());
-    let snapshot = inner.lock().unwrap_or_else(|p| p.into_inner()).save_snapshot();
-    // Encoding and disk I/O must not hold the lock acquired by every audio tick.
-    if let Some((path, data)) = snapshot {
+    let snapshots = {
+        let mut state = inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshots = std::mem::take(&mut state.deferred);
+        if let Some((path, data)) = state.save_snapshot() { snapshots.insert(path, data); }
+        snapshots
+    };
+    let mut success = true;
+    for (path, data) in snapshots {
         if let Err(error) = write(&path, &data) {
+            inner.lock().unwrap_or_else(|p| p.into_inner()).deferred.insert(path, data);
             log::warn!("could not save the listening history: {error}");
+            success = false;
         }
     }
+    success
 }
 
 impl History {
@@ -734,21 +767,37 @@ impl History {
             pending: None,
             utc_offset: 0,
             dirty: false,
+            deferred: BTreeMap::new(),
+            read_only: false,
             clock,
         }));
         let writes = Arc::new(Mutex::new(()));
         let wake = delay.and_then(|delay| {
-            let (sender, receiver) = crossbeam_channel::unbounded::<()>();
+            let (sender, receiver) = crossbeam_channel::bounded::<()>(1);
             let shared = inner.clone();
             let writer = writes.clone();
             std::thread::Builder::new()
                 .name("history-saver".into())
                 .spawn(move || {
                     let save = || save_history(&shared, &writer, write_atomic);
-                    while receiver.recv().is_ok() {
-                        std::thread::sleep(delay);
-                        while receiver.try_recv().is_ok() {}
-                        save();
+                    let mut retry: Option<Duration> = None;
+                    loop {
+                        use crossbeam_channel::RecvTimeoutError;
+                        let signal = match retry {
+                            Some(wait) => receiver.recv_timeout(wait),
+                            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                        };
+                        match signal {
+                            Err(RecvTimeoutError::Disconnected) => break,
+                            Ok(()) => {
+                                std::thread::sleep(delay);
+                                while receiver.try_recv().is_ok() {}
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                        }
+                        retry = if save() { None } else {
+                            Some(retry.map_or(delay, |wait| wait.saturating_mul(2)).min(Duration::from_secs(60)))
+                        };
                     }
                     save();
                 })
@@ -768,7 +817,7 @@ impl History {
         };
         if wake {
             if let Some(sender) = &self.wake {
-                let _ = sender.send(());
+                let _ = sender.try_send(());
             }
         }
         result
@@ -778,14 +827,16 @@ impl History {
     /// Сначала сохраняются данные исходящего аккаунта.
     pub fn set_account(&self, account: Option<i64>) {
         let _writer = self.writes.lock().unwrap_or_else(|p| p.into_inner());
-        self.with(|inner| {
-            if inner.account == account {
-                return;
-            }
+        let retry = self.with(|inner| {
+            if inner.account == account { return false; }
             inner.save();
             inner.account = account;
             inner.load();
+            inner.dirty || !inner.deferred.is_empty()
         });
+        if retry {
+            if let Some(sender) = &self.wake { let _ = sender.try_send(()); }
+        }
     }
 
     pub fn account(&self) -> Option<i64> {
@@ -980,6 +1031,54 @@ mod tests {
         history.flush();
         let (loaded, _) = rig(Some(dir.path().to_path_buf()));
         assert_eq!(loaded.stats("all", None).unwrap().summary.total_seconds, 18.0);
+    }
+
+    #[test]
+    fn failed_flush_retries_the_latest_snapshot_instead_of_losing_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let (history, _) = rig(Some(dir.path().into()));
+        let song = track(1, "A", 20);
+        history.tick(&song, 0.0, 20.0, true);
+        listen(&history, &song, 0.0, 12.0);
+        let ok = save_history(&history.inner, &history.writes, |_, _| {
+            listen(&history, &song, 12.0, 6.0);
+            Err(std::io::Error::other("injected write failure"))
+        });
+        assert!(!ok);
+        history.flush();
+        let (loaded, _) = rig(Some(dir.path().into()));
+        assert_eq!(loaded.entries().len(), 1);
+        assert_eq!(loaded.stats("all", None).unwrap().summary.total_seconds, 18.0);
+    }
+
+    #[test]
+    fn unsaved_history_stays_with_its_account_across_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (history, _) = rig(Some(dir.path().into()));
+        let song = track(9, "A", 10);
+        listen(&history, &song, 0.0, 6.0);
+        assert!(!save_history(&history.inner, &history.writes, |_, _| Err(std::io::Error::other("disk busy"))));
+        history.set_account(Some(8));
+        assert!(history.entries().is_empty());
+        history.set_account(Some(7));
+        assert_eq!(history.entries()[0].track.id(), song.id());
+        history.flush();
+        let (loaded, _) = rig(Some(dir.path().into()));
+        assert_eq!(loaded.entries()[0].track.id(), song.id());
+        assert!(!dir.path().join("listening-8.json").exists());
+    }
+
+    #[test]
+    fn future_history_version_is_not_downgraded_by_a_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = br#"{"version":99,"future":"kept","entries":[]}"#;
+        let path = dir.path().join("listening-7.json");
+        fs::write(&path, original).unwrap();
+        let (history, _) = rig(Some(dir.path().into()));
+        listen(&history, &track(1, "A", 10), 0.0, 6.0);
+        assert_eq!(history.entries().len(), 1); // in memory for this session
+        history.flush();
+        assert_eq!(fs::read(path).unwrap(), original);
     }
 
     /// Воспроизводит `seconds` из `track`, начиная с `from`, так как 4 сообщает в секунду.

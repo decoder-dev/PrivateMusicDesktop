@@ -91,9 +91,10 @@ fn checked_album(album: &Album) -> Result<()> {
 type ActivityHook = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Ошибки недействительной сессии VK: код 5 соответствует [`Error::Unauthorized`],
-/// коды 17 и 28 могут появиться при смене IP-адреса и требуют обновления токена.
+/// A validation challenge (17) or application authorization failure (28) is
+/// not a user-token expiration. Return the actual error for explicit recovery.
 fn needs_new_session(error: &Error) -> bool {
-    matches!(error, Error::Unauthorized | Error::Vk { code: 17 | 28, .. })
+    matches!(error, Error::Unauthorized)
 }
 
 fn describe_vk(error: &Error) -> String {
@@ -119,6 +120,8 @@ pub enum RadioSource {
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionState {
     pub signed_in: bool,
+    /// Increments on explicit account transitions, not token renewal.
+    pub generation: u64,
     pub profile: Option<Profile>,
     /// Значение false, если в секретном хранилище OS произошел сбой, поэтому вход в систему не
     /// сохранится после перезапуска.
@@ -147,6 +150,8 @@ pub struct Core {
     /// Одно обновление за раз: два экрана, одновременно выдающие 401, не должны повторно выдавать
     /// токен.
     refresh_lock: Mutex<()>,
+    /// Honor the token endpoint's Retry-After across concurrent/queued calls.
+    refresh_cooldown: Mutex<Option<(std::time::Instant, u16)>>,
     /// Сталкивался с каждым выходом из дома под этим замком. Обновление, начавшееся до выхода из
     /// системы, не должно возвращать пользователя в систему после завершения.
     generation: Mutex<u64>,
@@ -234,6 +239,7 @@ impl App {
             profile: Mutex::new(None),
             persistent: Mutex::new(durable),
             refresh_lock: Mutex::new(()),
+            refresh_cooldown: Mutex::new(None),
             generation: Mutex::new(0),
             token_url: options.token_url,
             lrclib: LrcLib::with_base(&options.lyrics_base).ok(),
@@ -409,14 +415,34 @@ impl Core {
         &self.controller
     }
 
+    /// Lightweight account revision for the native command admission gate.
+    /// Does not load credentials or query VK.
+    pub fn session_generation(&self) -> u64 {
+        *Self::lock(&self.generation)
+    }
+
     fn lock<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
         mutex.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Принимает новый сеанс (только что вошедший в систему или только что обновленный).
-    pub fn sign_in(&self, session: Session) {
+    pub fn sign_in(&self, mut session: Session) {
         let mut generation = Self::lock(&self.generation);
         *generation += 1;
+        self.controller.client().cancel_pending();
+        if let Some(previous) = self.controller.session() {
+            // An identical token can omit its known identity. A different token
+            // without a verified matching account must not inherit history or queue.
+            if session.access_token == previous.access_token && session.user_id.is_none() {
+                session.user_id = previous.user_id;
+            }
+            let same_account = session.user_id.is_some() && session.user_id == previous.user_id;
+            if !same_account {
+                self.controller.set_session(None);
+                self.history.set_account(None);
+            }
+        }
+        self.history.set_account(session.user_id);
         if let Err(error) = self.store.begin_login() { log::warn!("could not guard account replacement: {error}"); }
         self.adopt(session);
     }
@@ -446,9 +472,15 @@ impl Core {
     }
 
     fn clear_session(&self) {
-        if let Err(error) = self.store.clear() {
-            log::warn!("could not clear the session: {error}");
-        }
+        self.controller.client().cancel_pending();
+        let cleared = match self.store.clear() {
+            Ok(()) => self.store.is_durable(),
+            Err(error) => {
+                log::warn!("could not clear the session: {error}");
+                false
+            }
+        };
+        *Self::lock(&self.persistent) = cleared;
         *Self::lock(&self.profile) = None;
         self.history.set_account(None);
         self.controller.set_session(None);
@@ -456,11 +488,17 @@ impl Core {
 
     /// Повторите временную ошибку учетных данных OS без замены поставщика.
     pub fn retry_session_storage(&self) {
-        let _generation = Self::lock(&self.generation);
+        let generation = Self::lock(&self.generation);
         if !self.store.is_durable() { return; }
         if let Some(session) = self.controller.session() {
             *Self::lock(&self.persistent) = self.store.save(&session).is_ok();
         } else if !*Self::lock(&self.persistent) {
+            // Only startup may recover a temporarily locked store. After a
+            // user sign-out or expiration, retry deletion, never restore it.
+            if *generation != 0 {
+                *Self::lock(&self.persistent) = self.store.clear().is_ok();
+                return;
+            }
             if let Ok(session) = self.store.load() {
                 if let Some(session) = session {
                     self.history.set_account(session.user_id);
@@ -474,8 +512,10 @@ impl Core {
     pub fn session_state(&self) -> SessionState {
         let retry = !*Self::lock(&self.persistent);
         if retry { self.retry_session_storage(); }
+        let generation = Self::lock(&self.generation);
         SessionState {
             signed_in: self.controller.session().is_some(),
+            generation: *generation,
             profile: Self::lock(&self.profile).clone(),
             persistent: *Self::lock(&self.persistent),
         }
@@ -483,27 +523,47 @@ impl Core {
 
     /// Повторно выдает токен из сохраненного веб-файла cookie.
     fn refresh(&self, stale: &Session) -> Result<Session> {
+        self.refresh_for_generation(stale, None)
+    }
+
+    fn refresh_for_generation(&self, stale: &Session, expected: Option<u64>) -> Result<Session> {
         let refresh_started = std::time::Instant::now();
         let _one_at_a_time = Self::lock(&self.refresh_lock);
-        let started = *Self::lock(&self.generation);
+        let (started, current) = {
+            let generation = Self::lock(&self.generation);
+            if expected.is_some_and(|epoch| epoch != *generation) { return Err(Error::Unauthorized); }
+            (*generation, self.controller.session().ok_or(Error::Unauthorized)?)
+        };
         log::info!("session refresh: generation={started} lock_wait_ms={}", refresh_started.elapsed().as_millis());
         // Возможно, кто-то еще обновился, пока мы ждали блокировки.
-        let current = self.controller.session().ok_or(Error::Unauthorized)?;
         if current.access_token != stale.access_token {
             // Обновление можно использовать повторно, но вызов API не может пересекать учетные записи.
-            if current.user_id != stale.user_id { return Err(Error::Unauthorized); }
+            if current.user_id.is_none() || current.user_id != stale.user_id { return Err(Error::Unauthorized); }
             log::info!("session refresh: reusing a completed renewal");
             return Ok(current);
         }
+        {
+            let mut cooldown = Self::lock(&self.refresh_cooldown);
+            if let Some((deadline, status)) = *cooldown {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    return Err(Error::RetryAfter { status, seconds: remaining.as_secs().saturating_add(u64::from(remaining.subsec_nanos() != 0)) });
+                }
+                *cooldown = None;
+            }
+        }
         match exchange_at(&self.token_url, &stale.refresh_cookie, &stale.web_user_agent, now_unix()) {
             Ok(mut fresh) => {
-                fresh.user_id = fresh.user_id.or(stale.user_id);
                 let generation = Self::lock(&self.generation);
                 if *generation != started || self.controller.session().is_none() {
                     log::info!("session refresh: discarded obsolete result");
-                    // Вышел из системы, пока VK отвечал: оставайтесь вне системы.
                     return Err(Error::Unauthorized);
                 }
+                // Refresh should never silently substitute a different account.
+                if stale.user_id.zip(fresh.user_id).is_some_and(|(old, new)| old != new) {
+                    return Err(Error::Format("session refresh account mismatch".into()));
+                }
+                fresh.user_id = fresh.user_id.or(stale.user_id);
                 self.adopt(fresh.clone());
                 drop(generation);
                 log::info!("session refresh: succeeded elapsed_ms={}", refresh_started.elapsed().as_millis());
@@ -522,6 +582,13 @@ impl Core {
                 Err(Error::Unauthorized)
             }
             Err(other) => {
+                let generation = Self::lock(&self.generation);
+                if *generation != started || self.controller.session().is_none() {
+                    return Err(Error::Unauthorized);
+                }
+                if let Error::RetryAfter { status, seconds } = &other {
+                    *Self::lock(&self.refresh_cooldown) = Some((std::time::Instant::now() + std::time::Duration::from_secs((*seconds).clamp(1, 86_400)), *status));
+                }
                 log::warn!("session refresh: failed kind={} elapsed_ms={}", other.kind(), refresh_started.elapsed().as_millis());
                 Err(other)
             },
@@ -537,11 +604,17 @@ impl Core {
             let generation = Self::lock(&self.generation);
             (*generation, self.controller.session().ok_or(Error::Unauthorized)?)
         };
+        let mut preflight_failure = None;
         if session.needs_refresh(now_unix()) {
-            session = match self.refresh(&session) {
+            session = match self.refresh_for_generation(&session, Some(started)) {
                 Ok(fresh) => fresh,
-                Err(Error::Unauthorized) => return Err(Error::Unauthorized),
-                Err(_) => session, // временный сбой сети должен сохранить файл cookie
+                Err(error) if net::is_connectivity(&error) && session.expires_at.is_some_and(|expiry| expiry > now_unix()) => {
+                    // A still-valid token may survive a temporary connection loss,
+                    // but do not immediately retry the failed renewal on a 401.
+                    preflight_failure = Some(error);
+                    session
+                }
+                Err(error) => return Err(error),
             };
         }
         if *Self::lock(&self.generation) != started { return Err(Error::Unauthorized); }
@@ -552,14 +625,16 @@ impl Core {
             // другой сети): один раз обновите его из cookie и один раз спросите еще раз. Никогда не
             // петля.
             Err(error) if needs_new_session(&error) => {
+                if let Some(failed) = preflight_failure { return Err(failed); }
                 log::info!("VK refused the session ({}), renewing it once", describe_vk(&error));
-                let fresh = match self.refresh(&session) {
+                let fresh = match self.refresh_for_generation(&session, Some(started)) {
                     Ok(fresh) => fresh,
                     // Собственный сбой продления объясняет отказ во входе; для других ошибок полезен
                     // исходный ответ.
                     Err(renewal) if error == Error::Unauthorized => return Err(renewal),
                     Err(_) => return Err(error),
                 };
+                if *Self::lock(&self.generation) != started { return Err(Error::Unauthorized); }
                 let answer = call(self.controller.client(), &fresh);
                 if *Self::lock(&self.generation) != started { return Err(Error::Unauthorized); }
                 answer
@@ -608,6 +683,9 @@ impl Core {
         let generation = Self::lock(&self.generation);
         if *generation != started { return Err(Error::Unauthorized); }
         if let Some(mut session) = self.controller.session() {
+            if session.user_id.is_some_and(|id| id != profile.id) {
+                return Err(Error::Format("session profile account mismatch".into()));
+            }
             if session.user_id.is_none() {
                 session.user_id = Some(profile.id);
                 *Self::lock(&self.persistent) = self.store.save(&session).is_ok() && self.store.is_durable();
@@ -615,7 +693,7 @@ impl Core {
             }
         }
         // Сеанс, в котором не указано имя пользователя: история начинается сейчас.
-        if self.history.account().is_none() && self.controller.session().is_some() {
+        if self.controller.session().is_some() && self.history.account() != Some(profile.id) {
             self.history.set_account(Some(profile.id));
         }
         *Self::lock(&self.profile) = Some(profile.clone());
@@ -654,6 +732,12 @@ impl Core {
         self.offline()?.import_local(crate::local_audio::inspect(path, name)?)
     }
 
+    /// Edit only the labels of an already imported local audio entry. The
+    /// media bytes, track identity, and remote library remain unchanged.
+    pub fn edit_local_audio_metadata(&self, track_id: &str, title: &str, artist: &str, album: Option<&str>) -> Result<OfflineTrack> {
+        self.offline()?.update_local_metadata(track_id, title, artist, album)
+    }
+
     pub fn download_details(&self, track_id: &str) -> Option<crate::offline::DownloadDetails> {
         self.offline.as_ref()?.details(track_id)
     }
@@ -667,22 +751,28 @@ impl Core {
     pub fn download(&self, track: &Track) -> Result<OfflineTrack> {
         let store = self.offline()?;
         if let Some(existing) = store.list().into_iter().find(|e| e.track.id() == track.id()) {
-            if std::fs::metadata(store.dir().join(&existing.file)).is_ok_and(|file| file.is_file() && file.len() == existing.bytes && file.len() > 0) {
+            if store.details(&track.id()).is_some_and(|details| details.available) {
                 return Ok(existing);
             }
             // Запись в кэше может пережить файл, удаленный или усеченный за пределами приложения.
             // Загрузка и экспорт должен восстановить его вместо возврата успешного результата,
             // указывающего на отсутствие звука.
-            store.remove(&track.id())?;
+            // Keep the old index until the replacement has been committed.
         }
+        let started = *Self::lock(&self.generation);
         for attempt in 0..3 {
             let result = (|| {
+                if *Self::lock(&self.generation) != started { return Err(Error::Cancelled); }
                 let fresh = self.api(|client, session| client.refreshed_track(session, track))?;
                 let url = fresh.stream_url.as_deref().ok_or(Error::Unavailable)?;
                 fetch_to_end(url, &self.controller.fetch_config())
             })();
             match result {
-                Ok((kind, audio)) => return store.save(&Track { stream_url: None, ..track.clone() }, kind, &audio),
+                Ok((kind, audio)) => {
+                    let generation = Self::lock(&self.generation);
+                    if *generation != started { return Err(Error::Cancelled); }
+                    return store.save(&Track { stream_url: None, ..track.clone() }, kind, &audio);
+                }
                 Err(error) if attempt < 2 && (net::is_connectivity(&error) || matches!(error, Error::Http(401 | 403 | 404 | 410 | 408 | 429 | 500..=599))) => {
                     log::info!("download {}: refreshing the stream address (attempt {}/3)", error.kind(), attempt + 2);
                     net::drop_connections();

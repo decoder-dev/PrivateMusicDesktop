@@ -106,10 +106,74 @@ pub fn is_connectivity(error: &Error) -> bool {
 
 /// Ошибка I/O при чтении тела ответа, в тексте которого нет ничего из запроса (со знаком URL).
 pub fn read_error(error: &std::io::Error) -> Error {
-    if error.kind() == std::io::ErrorKind::TimedOut {
+    if error.kind() == std::io::ErrorKind::TimedOut
+        || error.get_ref().and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+    {
         Error::Timeout
     } else {
         Error::Transport("connection lost while reading".into())
+    }
+}
+
+/// Shared by client clones. An account change wakes backoff waits immediately.
+/// In-flight blocking I/O cannot be forcibly aborted; its result is discarded.
+#[derive(Default)]
+pub(crate) struct RequestEpoch {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl RequestEpoch {
+    pub(crate) fn advance(&self) {
+        let mut current = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        *current = current.wrapping_add(1);
+        self.changed.notify_all();
+    }
+}
+
+/// A complete operation (including attempts and backoff) owns one deadline.
+pub(crate) struct RequestBudget {
+    deadline: Instant,
+    cancel: Option<(Arc<RequestEpoch>, u64)>,
+}
+
+impl RequestBudget {
+    pub(crate) fn new(duration: Duration) -> Self {
+        Self { deadline: Instant::now() + duration, cancel: None }
+    }
+
+    pub(crate) fn cancellable(duration: Duration, epoch: Arc<RequestEpoch>) -> Self {
+        let generation = *epoch.generation.lock().unwrap_or_else(|p| p.into_inner());
+        Self { deadline: Instant::now() + duration, cancel: Some((epoch, generation)) }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if let Some((epoch, expected)) = &self.cancel {
+            let current = epoch.generation.lock().unwrap_or_else(|p| p.into_inner());
+            if *current != *expected { return Err(Error::Cancelled); }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        let time = self.deadline.saturating_duration_since(Instant::now());
+        (!time.is_zero()).then_some(time)
+    }
+
+    pub(crate) fn wait(&self, duration: Duration) -> Result<bool> {
+        self.check()?;
+        if self.remaining().is_none_or(|left| duration >= left) { return Ok(false); }
+        match &self.cancel {
+            Some((epoch, expected)) => {
+                let current = epoch.generation.lock().unwrap_or_else(|p| p.into_inner());
+                let (current, _) = epoch.changed.wait_timeout_while(current, duration, |v| *v == *expected)
+                    .unwrap_or_else(|p| p.into_inner());
+                if *current != *expected { return Err(Error::Cancelled); }
+            }
+            None => std::thread::sleep(duration),
+        }
+        Ok(self.remaining().is_some())
     }
 }
 

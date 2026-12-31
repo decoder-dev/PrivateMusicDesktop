@@ -34,6 +34,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 [target.'cfg(target_os = "android")'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
+# Atomic no-follow and nonblocking open of the app's local playback files.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 
@@ -41,7 +45,9 @@ keyring = { version = "3", features = ["apple-native"] }
 keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+# Keep the encrypted Secret Service backend without resolving the obsolete optional async/zbus adapter.
+keyring-core = "1.1.1"
+dbus-secret-service-keyring-store = { version = "1.1.0", features = ["crypto-rust", "vendored"] }
 
 [dev-dependencies]
 tiny_http = "0.12"

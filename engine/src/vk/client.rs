@@ -13,7 +13,10 @@ use crate::{Error, Result};
 pub const DEFAULT_BASE_URL: &str = "https://api.vk.ru";
 pub const API_VERSION: &str = "5.199";
 const MAX_API_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_INLINE_WAIT: f64 = 8.0;
+pub(crate) const MAX_INLINE_WAIT: f64 = 8.0;
+const MAX_API_ATTEMPTS: u32 = 3;
+const API_BUDGET: Duration = Duration::from_secs(30);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Что нужно API от вошедшего в систему пользователя. Хранится приложением, никогда не регистрируется.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -47,6 +50,7 @@ pub struct VkClient {
     base: Url,
     version: String,
     cooldown: Arc<Mutex<Option<(Instant, u16)>>>,
+    epoch: Arc<net::RequestEpoch>,
 }
 
 /// Секунды ожидания перед повторной попыткой. `Retry-After` — это текст, управляемый сервером:
@@ -64,13 +68,18 @@ pub fn retry_delay(attempt: u32, retry_after: Option<&str>, jitter: f64) -> f64 
     announced.unwrap_or(exponential * jitter).clamp(0.2, 86400.0)
 }
 
-fn read_api_body(mut reader: impl Read, limit: u64, budget: Duration) -> Result<Vec<u8>> {
+pub(crate) fn read_api_body(mut reader: impl Read, limit: u64, budget: Duration) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     let deadline = Instant::now() + budget;
     let mut chunk = [0u8; 16 * 1024];
     loop {
         if Instant::now() >= deadline { return Err(Error::Timeout); }
-        let n = reader.read(&mut chunk).map_err(|error| net::read_error(&error))?;
+        let n = match reader.read(&mut chunk) {
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(net::read_error(&error)),
+        };
+        if Instant::now() >= deadline { return Err(Error::Timeout); }
         if n == 0 { break; }
         if body.len() as u64 + n as u64 > limit { return Err(Error::Format("API response exceeds size limit".into())); }
         body.extend_from_slice(&chunk[..n]);
@@ -87,12 +96,25 @@ impl VkClient {
     /// тесты могут взаимодействовать с локальным сервером.
     pub fn with_base(base: &str) -> Result<Self> {
         let base = Url::parse(base).map_err(|_| Error::InvalidRequest)?;
-        let loopback = matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
-        if base.scheme() != "https" && !(loopback && base.scheme() == "http") {
+        let loopback = match base.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain("localhost")) => true,
+            _ => false,
+        };
+        if (base.scheme() != "https" && !(loopback && base.scheme() == "http"))
+            || base.host_str().is_none()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
             return Err(Error::InvalidRequest);
         }
         let http = net::shared_pool(|| {
             reqwest::blocking::Client::builder()
+                // Our request loop owns the exact retry/at-most-once contract.
+                .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(30))
                 .connect_timeout(Duration::from_secs(15))
                 // Соединение в течение длительного времени простоя - это то, которое отключил
@@ -105,7 +127,13 @@ impl VkClient {
                 .build()
                 .map_err(Error::from)
         })?;
-        Ok(Self { http, base, version: API_VERSION.to_string(), cooldown: Arc::new(Mutex::new(None)) })
+        Ok(Self { http, base, version: API_VERSION.to_string(), cooldown: Arc::new(Mutex::new(None)), epoch: Arc::default() })
+    }
+
+    /// Called on explicit account replacement or sign-out. Stop queued retries
+    /// and discard stale results without resetting the server's rate limit.
+    pub fn cancel_pending(&self) {
+        self.epoch.advance();
     }
 
     pub fn cooldown_remaining(&self) -> Duration {
@@ -132,7 +160,9 @@ impl VkClient {
     }
 
     fn url(&self, method: &str) -> Result<Url> {
-        if method.is_empty() || !method.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
+        if method.len() > 128 || !method.split('.').all(|segment| {
+            !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }) {
             return Err(Error::InvalidRequest);
         }
         self.base.join(&format!("method/{method}")).map_err(|_| Error::InvalidRequest)
@@ -147,42 +177,41 @@ impl VkClient {
     /// Для вызовов, которые что-то меняют (добавление, удаление): повторная попытка после тайм-аута или
     /// 5xx может применить изменение дважды, поэтому будет ровно одна попытка.
     pub fn call_once(&self, session: &Session, method: &str, params: &[(&str, String)]) -> Result<Value> {
-        // Лимит, известный до отправки, не является неподтверждённой записью.
-        if let Some(error) = self.active_limit() { return Err(error); }
-        match self.call_with(session, method, params, 1) {
-            Err(error) if matches!(error, Error::Timeout | Error::Transport(_) | Error::Format(_) | Error::Http(408 | 500..=599) | Error::RetryAfter { status:500..=599,.. }) => {
-                log::warn!("{method}: write result is unconfirmed kind={}", error.kind());
-                Err(Error::UnconfirmedWrite)
-            }
-            result => result,
-        }
+        self.call_budgeted(session, method, params, 1, None, true)
     }
 
     /// Чтение, которое может быть выполнено всего `attempts` раз (вызывающая сторона выполняет
     /// собственное ожидание между раундами, как это делает восстановление потока).
     pub fn call_limited(&self, session: &Session, method: &str, params: &[(&str, String)], attempts: u32) -> Result<Value> {
-        self.call_with(session, method, params, attempts.max(1))
+        self.call_with(session, method, params, attempts.clamp(1, MAX_API_ATTEMPTS))
     }
 
     /// После сбоя транспорта соединения в пуле вызывают подозрение (коммутатор VPN оставляет
     /// неработающие сокеты): отбросьте их, чтобы следующий запрос набрался снова. Возвращает true,
     /// когда вызывающий абонент должен повторить попытку сейчас, после того как отсрочка была отложена.
-    fn transport_failed(&self, method: &str, error: &Error, attempt: u32, attempts: u32) -> bool {
+    fn transport_failed(&self, method: &str, error: &Error, attempt: u32, attempts: u32, budget: &net::RequestBudget) -> Result<bool> {
         if !net::is_connectivity(error) {
-            return false;
+            return Ok(false);
         }
         self.reset_connections();
         if attempt >= attempts {
             log::warn!("{method}: {} (attempt {attempt}/{attempts}), giving up", error.kind());
-            return false;
+            return Ok(false);
         }
         log::info!("{method}: {} → new connections (attempt {}/{attempts})", error.kind(), attempt + 1);
-        sleep(retry_delay(attempt - 1, None, net::jitter_unit() * 0.3 + 0.85));
-        true
+        budget.wait(Duration::from_secs_f64(retry_delay(attempt - 1, None, net::jitter_unit() * 0.3 + 0.85)))
     }
 
     fn call_with(&self, session: &Session, method: &str, params: &[(&str, String)], attempts: u32) -> Result<Value> {
-        self.call_budgeted(session, method, params, attempts, None)
+        // Only methods whose semantics are known to be read-only may be
+        // repeated. An unknown method could change state, even in a generic call.
+        let read = matches!(method,
+            "users.get" | "friends.get" | "catalog.getAudio" | "catalog.getAudioArtist" | "catalog.getSection"
+            | "execute.getPlaylist" | "audio.get" | "audio.getAlbumsByArtist" | "audio.getAudiosByArtist"
+            | "audio.getById" | "audio.getLyrics" | "audio.getPlaylistById" | "audio.getPlaylists"
+            | "audio.getRecommendations" | "audio.getStreamMixAudios" | "audio.getStreamMixSettings"
+            | "audio.getUploadServer" | "photos.getAudioPlaylistCoverUploadServer" | "audio.search" | "audio.searchAlbums" | "audio.searchArtists");
+        self.call_budgeted(session, method, params, attempts, None, !read)
     }
 
     /// Проверка доступности VK всегда обращается к серверу и не использует кеш профиля.
@@ -191,15 +220,33 @@ impl VkClient {
         if let Some(error) = self.active_limit() { return Err(error); }
         // Проверка новой сети не должна использовать сокет, оставшийся от старой.
         self.reset_connections();
-        let value = self.call_budgeted(session, "users.get", &[], 1, Some(Duration::from_secs(8)))?;
+        let value = self.call_budgeted(session, "users.get", &[], 1, Some(Duration::from_secs(8)), false)?;
         if value.as_array().and_then(|items| items.first()).and_then(model::parse_profile).is_none() {
             return Err(Error::Format("network probe: invalid profile".into()));
         }
         Ok(())
     }
 
-    fn call_budgeted(&self, session: &Session, method: &str, params: &[(&str, String)], attempts: u32, timeout: Option<Duration>) -> Result<Value> {
+    fn call_budgeted(&self, session: &Session, method: &str, params: &[(&str, String)], attempts: u32, timeout: Option<Duration>, write: bool) -> Result<Value> {
         let url = self.url(method)?;
+        // Reserved and duplicated fields must never override the account or the
+        // API version chosen by this client. Reject before sending a request.
+        let mut keys = std::collections::HashSet::from(["access_token", "v", "https", "lang"]);
+        if params.iter().any(|(key, _)| key.is_empty() || !keys.insert(*key)) {
+            return Err(Error::InvalidRequest);
+        }
+        let budget = net::RequestBudget::cancellable(timeout.unwrap_or(API_BUDGET), self.epoch.clone());
+        let attempts = if write { 1 } else { attempts.clamp(1, MAX_API_ATTEMPTS) };
+        let finish = |error| {
+            // Only classify an ambiguous write after the request was attempted.
+            // A local preflight/rate cooldown check does not imply a write.
+            if write && matches!(error, Error::Timeout | Error::Transport(_) | Error::Format(_)
+                | Error::Http(408 | 500..=599) | Error::RetryAfter { status:408 | 500..=599, .. }
+                | Error::Vk {code:10, ..}) {
+                log::warn!("{method}: write result is unconfirmed kind={}", error.kind());
+                Error::UnconfirmedWrite
+            } else { error }
+        };
         let mut form: Vec<(&str, String)> = vec![
             ("access_token", session.access_token.clone()),
             ("v", self.version.clone()),
@@ -210,83 +257,127 @@ impl VkClient {
 
         let mut attempt = 0;
         loop {
+            budget.check()?;
             if let Some(error) = self.active_limit() { return Err(error); }
+            let remaining = budget.remaining().ok_or(Error::Timeout)?;
             attempt += 1;
             let last = attempt >= attempts;
-            let mut request = self
+            let request = self
                 .http
                 .get()
                 .post(url.clone())
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded; charset=utf-8")
                 .header(ACCEPT, "application/json")
                 .header(USER_AGENT, session.api_user_agent.as_str())
-                .form(&form);
-            if let Some(timeout) = timeout { request = request.timeout(timeout); }
+                .form(&form)
+                .timeout(remaining.min(ATTEMPT_TIMEOUT));
             let sent = request.send();
+            budget.check()?;
             let response = match sent {
                 Ok(r) => r,
                 Err(err) => {
                     let mapped = Error::from(err);
-                    if self.transport_failed(method, &mapped, attempt, attempts) {
+                    if self.transport_failed(method, &mapped, attempt, attempts, &budget)? {
                         continue;
                     }
-                    return Err(mapped);
+                    return Err(finish(mapped));
                 }
             };
             let status = response.status().as_u16();
             let announced = net::retry_after(response.headers()).map(|delay| delay.as_secs_f64());
             if status == 401 { return Err(Error::Unauthorized); }
             if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
+                drop(response);
                 let delay = announced.unwrap_or_else(|| retry_delay(attempt - 1, None, net::jitter_unit() * 0.3 + 0.85)).max(0.2);
                 if status == 429 || announced.is_some() { self.defer_requests(delay, status); }
-                if !last && delay <= MAX_INLINE_WAIT {
-                    log::info!("{method}: HTTP {status}, retrying (attempt {}/{attempts}, delay_ms={})", attempt + 1, (delay * 1000.0) as u64);
-                    sleep(delay);
+                if !last && delay <= MAX_INLINE_WAIT && budget.wait(Duration::from_secs_f64(delay))? {
+                    log::info!("{method}: HTTP {status}, retrying (attempt {}/{attempts})", attempt + 1);
                     continue;
                 }
-                if let Some(delay) = announced {
-                    return Err(Error::RetryAfter {status,seconds:(delay.ceil() as u64).max(1)});
+                if announced.is_some() || status == 429 {
+                    return Err(finish(Error::RetryAfter {status,seconds:(delay.ceil() as u64).max(1)}));
                 }
-                return Err(Error::Http(status));
+                return Err(finish(Error::Http(status)));
             }
-            let body = match read_api_body(response, MAX_API_BYTES, timeout.unwrap_or(Duration::from_secs(30))) {
+            if !(200..300).contains(&status) {
+                return Err(finish(Error::Http(status)));
+            }
+            let remaining = budget.remaining().ok_or_else(|| finish(Error::Timeout))?;
+            let body = match read_api_body(response, MAX_API_BYTES, remaining) {
                 Ok(body) => body,
                 Err(err) => {
+                    budget.check()?;
                     // Соединение прервалось, пока приходил ответ.
                     let mapped = err;
-                    if self.transport_failed(method, &mapped, attempt, attempts) {
+                    if self.transport_failed(method, &mapped, attempt, attempts, &budget)? {
                         continue;
                     }
-                    return Err(mapped);
+                    return Err(finish(mapped));
                 }
             };
+            budget.check()?;
             log::debug!("POST {method} status={status} bytes={}", body.len());
 
             let parsed: Option<Value> = serde_json::from_slice(&body).ok();
-            let vk_error = parsed.as_ref().and_then(|v| v.get("error"));
-            let vk_code = vk_error.and_then(|e| e.get("error_code")).and_then(model::int);
-            if status == 401 || vk_code == Some(5) {
-                return Err(Error::Unauthorized);
+            let vk_error = parsed.as_ref().and_then(|v| v.get("error")).filter(|e| !e.is_null());
+            if vk_error.is_some() && parsed.as_ref().is_some_and(|v| v.get("response").is_some()) {
+                return Err(finish(Error::Format(format!("{method}: conflicting response and error"))));
             }
-            if !(200..300).contains(&status) {
-                return Err(Error::Http(status));
-            }
-            if let Some(error) = vk_error {
-                let code = vk_code.unwrap_or(0);
-                let delay = announced.unwrap_or_else(|| retry_delay(attempt - 1, None, net::jitter_unit() * 0.3 + 0.85)).max(0.2);
-                if matches!(code, 6 | 9) { self.defer_requests(delay, 429); }
-                // 6: слишком много запросов в секунду, 9: контроль флуда, 10: внутренний.
-                if matches!(code, 6 | 9 | 10) && !last && delay <= MAX_INLINE_WAIT {
-                    log::info!("{method}: VK error {code}, retrying (attempt {}/{attempts})", attempt + 1);
-                    sleep(delay);
-                    continue;
+            // execute may return partial data alongside nested failures. A nil
+            // list in that case is not evidence that the playlist is empty.
+            if let Some(errors) = parsed.as_ref().and_then(|v| v.get("execute_errors")).filter(|v| !v.is_null()) {
+                let errors = errors.as_array().ok_or_else(|| finish(Error::Format(format!("{method}: invalid execute errors"))))?;
+                let mut mapped = errors.iter().map(|error| {
+                    match error.get("error_code").and_then(model::exact_int).filter(|c| *c > 0) {
+                        // A missing method inside the procedure does not
+                        // mean the outer method itself is unsupported.
+                        None | Some(3) => Error::Format("nested VK request failed".into()),
+                        Some(code) => Error::from_vk(code, error.get("error_msg").and_then(Value::as_str)),
+                    }
+                });
+                if let Some(first) = mapped.next() {
+                    let error = if is_fatal(&first) { first } else { mapped.find(is_fatal).unwrap_or(first) };
+                    return Err(finish(error));
                 }
-                let message = error.get("error_msg").and_then(Value::as_str).unwrap_or("").to_string();
-                return Err(Error::Vk { code, message });
             }
-            return parsed
-                .and_then(|v| v.get("response").cloned())
-                .ok_or_else(|| Error::Format(format!("{method}: no response field")));
+            let vk_code = vk_error.and_then(|e| e.get("error_code")).and_then(model::exact_int).filter(|code| *code > 0);
+            if vk_code == Some(5) { return Err(Error::Unauthorized); }
+            if let Some(error) = vk_error {
+                let code = vk_code.ok_or_else(|| finish(Error::Format(format!("{method}: invalid error envelope"))))?;
+                let delay = announced.unwrap_or_else(|| retry_delay(attempt - 1, None, net::jitter_unit() * 0.3 + 0.85)).max(0.2);
+                let transient_status = match code { 6 | 9 => Some(429), 10 => Some(503), _ => None };
+                if let Some(status) = transient_status {
+                    if status == 429 || announced.is_some() { self.defer_requests(delay, status); }
+                    if !last && delay <= MAX_INLINE_WAIT && budget.wait(Duration::from_secs_f64(delay))? {
+                        log::info!("{method}: VK error {code}, retrying (attempt {}/{attempts})", attempt + 1);
+                        continue;
+                    }
+                    if announced.is_some() {
+                        return Err(finish(Error::RetryAfter { status, seconds: (delay.ceil() as u64).max(1) }));
+                    }
+                }
+                return Err(finish(Error::from_vk(code, error.get("error_msg").and_then(Value::as_str))));
+            }
+            let value = parsed.and_then(|v| v.get("response").cloned())
+                .ok_or_else(|| finish(Error::Format(format!("{method}: no response field"))))?;
+            let scalar = value == Value::Bool(true) || model::exact_int(&value).is_some_and(|n| n > 0);
+            let valid_receipt = match method {
+                "audio.delete" | "audio.deletePlaylist" | "audio.addToPlaylist" | "audio.removeFromPlaylist" => scalar,
+                "audio.editPlaylist" => {
+                    // Some clients receive the updated playlist instead of 1.
+                    // Another playlist's receipt does not confirm this edit.
+                    let param = |name| params.iter().find(|(k, _)| *k == name)
+                        .and_then(|(_, v)| v.parse::<i64>().ok());
+                    let id = value.get("id").and_then(model::exact_int);
+                    let owner = value.get("owner_id").and_then(model::exact_int);
+                    scalar || (id.is_some() && owner.is_some() && id == param("playlist_id") && owner == param("owner_id"))
+                }
+                _ => !value.is_null() && value != Value::Bool(false) && model::exact_int(&value) != Some(0),
+            };
+            if write && !valid_receipt {
+                return Err(finish(Error::Format(format!("{method}: no write confirmation"))));
+            }
+            return Ok(value);
         }
     }
 
@@ -314,7 +405,7 @@ impl VkClient {
             "audio.get",
             &[("owner_id", user.to_string()), ("count", count.to_string()), ("offset", offset.to_string())],
         )?;
-        Ok(tracks_page(&value, offset, Some(user)))
+        tracks_page(&value, offset, Some(user))
     }
 
     /// Копирует трек в пользовательский «Моя музыка». Возвращает копию, имеющую собственный идентификатор
@@ -327,12 +418,11 @@ impl VkClient {
         if let Some(key) = track.access_key.as_deref().filter(|k| !k.is_empty()) {
             params.push(("access_key", key.to_string()));
         }
+        // Resolve ownership before the change: a failed profile read after the
+        // server accepted an add must not encourage a duplicate add.
+        let owner = self.user_id(session)?;
         let value = self.call_once(session, "audio.add", &params)?;
-        let id = model::int(&value).filter(|id| *id > 0).ok_or_else(|| Error::Format("audio.add: no id".into()))?;
-        let owner = match session.user_id {
-            Some(user) => user,
-            None => self.user_id(session)?,
-        };
+        let id = model::exact_int(&value).filter(|id| *id > 0).ok_or(Error::UnconfirmedWrite)?;
         Ok(Track { track_id: id, owner_id: owner, access_key: None, ..track.clone() })
     }
 
@@ -363,10 +453,7 @@ impl VkClient {
 
     fn recommendations_with(&self, session: &Session, seed: Option<&Track>, shuffle: bool) -> Result<Vec<Track>> {
         if seed.is_some_and(Track::is_local) { return Err(Error::InvalidRequest); }
-        let user = match session.user_id {
-            Some(user) => Some(user),
-            None => self.user_id(session).ok(),
-        };
+        let user = session.user_id;
         let mut params = vec![("count", "100".to_string()), ("shuffle", if shuffle { "1" } else { "0" }.to_string())];
         if let Some(user) = user {
             params.push(("user_id", user.to_string()));
@@ -375,7 +462,7 @@ impl VkClient {
             params.push(("target_audio", format!("{}_{}", seed.owner_id, seed.track_id)));
         }
         let value = self.call(session, "audio.getRecommendations", &params)?;
-        let mut tracks = tracks_page(&value, 0, user).items;
+        let mut tracks = tracks_page(&value, 0, user)?.items;
         if let Some(seed) = seed {
             tracks.retain(|t| t.id() != seed.id());
         }
@@ -422,12 +509,19 @@ impl VkClient {
         use crate::radio::{PAGE_SIZE, WINDOW_PAGES};
         let pages: Vec<Result<Vec<Track>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..WINDOW_PAGES)
-                .map(|page| scope.spawn(move || self.stream_mix(session, mix_id, offset + page * PAGE_SIZE, PAGE_SIZE, options)))
+                .filter_map(|page| offset.checked_add(page * PAGE_SIZE))
+                .map(|start| scope.spawn(move || self.stream_mix(session, mix_id, start, PAGE_SIZE, options)))
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap_or(Err(Error::Cancelled))).collect()
         });
-        if pages.iter().any(|page| matches!(page, Err(Error::Unauthorized))) {
-            return Err(Error::Unauthorized);
+        // Partial pages are useful during a temporary outage, but never return
+        // old-account data on cancellation or hide a permission/rate challenge.
+        for error in pages.iter().filter_map(|page| page.as_ref().err()) {
+            if is_access_denied(error) || matches!(error, Error::Unauthorized | Error::Cancelled
+                | Error::Http(401 | 403 | 429) | Error::RetryAfter { .. }
+                | Error::Vk {code: 6 | 9 | 14 | 17 | 28, ..}) {
+                return Err(error.clone());
+            }
         }
         let mut known = std::collections::HashSet::new();
         let mut tracks = Vec::new();
@@ -549,7 +643,7 @@ impl VkClient {
         for (section, result) in sections.iter().zip(results) {
             match result {
                 Ok(payload) => payloads.push((*section, payload)),
-                Err(Error::Unauthorized) => return Err(Error::Unauthorized),
+                Err(error) if is_fatal(&error) => return Err(error),
                 Err(error) => log::warn!(
                     "catalog.getSection dropped: {} (section \"{}\", id length {})",
                     error.kind(),
@@ -580,7 +674,7 @@ impl VkClient {
                 ("sort", "2".into()),
             ],
         )?;
-        Ok(tracks_page(&value, offset, user))
+        tracks_page(&value, offset, user)
     }
 
     pub fn playlists(&self, session: &Session, offset: u32, count: u32) -> Result<Page<Playlist>> {
@@ -594,7 +688,7 @@ impl VkClient {
             "audio.getPlaylists",
             &[("owner_id", owner_id.to_string()), ("count", count.to_string()), ("offset", offset.to_string())],
         )?;
-        let (entries, raw_count) = collect_entries(&value);
+        let (entries, raw_count) = collect_entries(&value)?;
         // Последующие выпуски возвращаются в тот же список; им место на полке «Альбомы»
         // (`followed_albums`), и здесь остаются только те, что VK обозначены как релиз вне всякого
         // сомнения.
@@ -604,8 +698,8 @@ impl VkClient {
             .filter(|entry| !looks_like_followed_album(entry))
             .filter_map(model::parse_playlist)
             .collect();
-        let total = value.get("count").and_then(model::int).unwrap_or(0).max(0) as u32;
-        let total = total.max(offset + raw_count);
+        let total = value.get("count").and_then(model::count_u32).unwrap_or(0);
+        let total = total.max(offset.saturating_add(raw_count));
         Ok(Page { items, total, next_offset: model::next_offset(offset, raw_count, total) })
     }
 
@@ -621,11 +715,11 @@ impl VkClient {
                 ("count", count.to_string()),
             ],
         )?;
-        let (entries, raw_count) = collect_entries(&value);
+        let (entries, raw_count) = collect_entries(&value)?;
         // Удаленные или заблокированные учетные записи возвращаются без имени: их нет в списке.
         let items: Vec<Profile> =
             entries.iter().filter(|entry| entry.get("deactivated").is_none()).filter_map(model::parse_profile).collect();
-        let total = value.get("count").and_then(model::int).map(|n| n.max(0) as u32).unwrap_or(0).max(offset + raw_count);
+        let total = value.get("count").and_then(model::count_u32).unwrap_or(0).max(offset.saturating_add(raw_count));
         Ok(Page { items, total, next_offset: model::next_offset(offset, raw_count, total) })
     }
 
@@ -638,7 +732,7 @@ impl VkClient {
             "audio.get",
             &[("owner_id", owner_id.to_string()), ("count", count.to_string()), ("offset", offset.to_string())],
         )?;
-        Ok(tracks_page(&value, offset, Some(user)))
+        tracks_page(&value, offset, Some(user))
     }
 
     /// Плейлисты друга (`audio.getPlaylists` его идентификатора).
@@ -683,8 +777,11 @@ impl VkClient {
         if let Some(hidden) = hidden { params.push(("no_discover", if hidden { "1" } else { "0" }.into())); }
         let value = self.call_once(session, "audio.createPlaylist", &params)?;
         // VK отвечает новым плейлистом; заполните то, что может быть упущено.
-        let mut playlist = model::parse_playlist(&value).ok_or_else(|| Error::Format("audio.createPlaylist".into()))?;
-        playlist.owner_id = user;
+        let mut playlist = model::parse_playlist(&value)
+            .filter(|p| p.playlist_id > 0 && p.owner_id == user
+                && value.get("id").and_then(model::exact_int) == Some(p.playlist_id)
+                && value.get("owner_id").and_then(model::exact_int) == Some(user))
+            .ok_or(Error::UnconfirmedWrite)?;
         if playlist.title.is_empty() || playlist.title == "Playlist" {
             playlist.title = title;
         }
@@ -759,7 +856,7 @@ impl VkClient {
             params.push(("access_key", key.to_string()));
         }
         let value = self.call(session, "audio.get", &params)?;
-        Ok(tracks_page(&value, offset, session.user_id))
+        tracks_page(&value, offset, session.user_id)
     }
 
     /// Исполнители, соответствующие запросу (`audio.searchArtists`). Ответ — `{count, items}`, но он
@@ -792,7 +889,7 @@ impl VkClient {
             &[("artist_id", artist_id.to_string()), ("count", count.to_string()), ("offset", offset.to_string())],
         ) {
             Ok(value) => {
-                let page = tracks_page(&value, offset, user);
+                let page = tracks_page(&value, offset, user)?;
                 if !page.items.is_empty() {
                     return Ok(page);
                 }
@@ -827,8 +924,8 @@ impl VkClient {
             &[("artist_id", artist_id.to_string()), ("count", count.to_string()), ("offset", offset.to_string())],
         ) {
             Ok(value) => {
-                list = collect_entries(&value).0.iter().filter_map(model::parse_album).collect();
-                list_total = value.get("count").and_then(model::int).map(|n| n.max(0) as u32);
+                list = collect_entries(&value)?.0.iter().filter_map(model::parse_album).collect();
+                list_total = value.get("count").and_then(model::count_u32);
             }
             Err(error) if is_fatal(&error) => return Err(error),
             Err(error) => log::debug!("audio.getAlbumsByArtist: {}, trying the catalogue", error.kind()),
@@ -851,9 +948,9 @@ impl VkClient {
             "audio.searchAlbums",
             &[("q", query.to_string()), ("count", count.to_string()), ("offset", offset.to_string())],
         )?;
-        let (entries, raw_count) = collect_entries(&value);
+        let (entries, raw_count) = collect_entries(&value)?;
         let items: Vec<Album> = entries.iter().filter_map(model::parse_album).collect();
-        let total = value.get("count").and_then(model::int).map(|n| n.max(0) as u32).unwrap_or(offset + raw_count);
+        let total = value.get("count").and_then(model::count_u32).unwrap_or(offset.saturating_add(raw_count));
         Ok(Page { items, total, next_offset: model::next_offset(offset, raw_count, total) })
     }
 
@@ -863,83 +960,38 @@ impl VkClient {
     /// помечает как рукотворное, не учитывается.
     pub fn followed_albums(&self, session: &Session, offset: u32, count: u32) -> Result<Page<Album>> {
         let mut params = vec![("count", count.to_string()), ("offset", offset.to_string()), ("filters", "albums".to_string())];
-        if let Ok(user) = self.user_id(session) {
+        if let Some(user) = session.user_id {
             params.push(("owner_id", user.to_string()));
         }
         let value = self.call(session, "audio.getPlaylists", &params)?;
-        let (entries, raw_count) = collect_entries(&value);
+        let (entries, raw_count) = collect_entries(&value)?;
         let items: Vec<Album> = entries
             .iter()
             .filter_map(library_entry)
             .filter(|entry| !has_playlist_marker(entry))
             .filter_map(model::parse_album)
             .collect();
-        let total = value.get("count").and_then(model::int).map(|n| n.max(0) as u32).unwrap_or(offset + raw_count);
-        let total = total.max(offset + raw_count);
+        let total = value.get("count").and_then(model::count_u32).unwrap_or(offset.saturating_add(raw_count));
+        let total = total.max(offset.saturating_add(raw_count));
         // Всегда продолжается полная страница: `count` VK в этом списке не всегда описывает тот же
         // набор, что и `items`.
         let next_offset = match raw_count {
             0 => None,
-            n if n >= count => Some(offset + n),
+            n if n >= count => offset.checked_add(n),
             n => model::next_offset(offset, n, total),
         };
         Ok(Page { items, total, next_offset })
     }
 
-    /// `album` с пригодным для использования `access_key`, когда он требуется для выпуска сообщества.
-    /// Не изменяется, если он уже есть или им владеет человек.
-    pub fn resolved_album(&self, session: &Session, album: &Album) -> Result<Album> {
-        if !album.needs_access_key() {
-            return Ok(album.clone());
-        }
-        Ok(self.resolve_album_access_key(session, album, false)?.unwrap_or_else(|| album.clone()))
+    /// Keep the exact locator selected in the UI. Never replace its key,
+    /// owner, or id using a similarly named public search result.
+    pub fn resolved_album(&self, _session: &Session, album: &Album) -> Result<Album> {
+        Ok(album.clone())
     }
 
-    /// Одна страница треков альбома и описание альбома как VK.
-    ///
-    /// `execute.getPlaylist`, затем `audio.get` для сеансов, которые отклоняют первый. Если в доступе
-    /// отказано, ключ снова ищется посредством поиска; когда методы плейлиста по-прежнему отказываются
-    /// (или отвечают пусто), альбом собирается из принадлежащих ему публичных хитов `audio.search`.
+    /// The server's empty list is a valid result. A denial, timeout, malformed
+    /// response or challenge is not permission to search for another copy.
     pub fn album_tracks(&self, session: &Session, album: &Album, offset: u32, count: u32) -> Result<AlbumTracks> {
-        let effective = self.resolved_album(session, album)?;
-        let mut last_error = None;
-        match self.fetch_album_tracks(session, &effective, offset, count) {
-            Ok(found) if !found.tracks.items.is_empty() => return Ok(found),
-            Ok(_) => {}
-            Err(error) if is_fatal(&error) => return Err(error),
-            Err(error) => {
-                if is_access_denied(&error) {
-                    let recovered = self.resolve_album_access_key(session, album, true).ok().flatten();
-                    if let Some(recovered) = recovered.filter(|r| r.usable_access_key() != effective.usable_access_key()) {
-                        if let Ok(found) = self.fetch_album_tracks(session, &recovered, offset, count) {
-                            if !found.tracks.items.is_empty() {
-                                return Ok(found);
-                            }
-                        }
-                    }
-                }
-                last_error = Some(error);
-            }
-        }
-        match self.album_tracks_via_search(session, album, offset, count) {
-            Ok(tracks) if !tracks.items.is_empty() => return Ok(AlbumTracks { album: effective, tracks }),
-            Err(error) if is_fatal(&error) => return Err(error),
-            _ => {}
-        }
-        Err(match last_error {
-            Some(error) if is_access_denied(&error) => {
-                let code = match error {
-                    Error::Vk { code, .. } if code > 0 => code,
-                    _ => 15,
-                };
-                Error::Vk { code, message: ALBUM_DENIED.into() }
-            }
-            Some(error) => error,
-            None => Error::Format("album: no tracks".into()),
-        })
-    }
-
-    fn fetch_album_tracks(&self, session: &Session, album: &Album, offset: u32, count: u32) -> Result<AlbumTracks> {
         let user = session.user_id;
         let mut params = vec![
             ("owner_id", album.owner_id.to_string()),
@@ -956,37 +1008,32 @@ impl VkClient {
             Ok(value) => {
                 // VK описывает список воспроизведения рядом с его аудиозаписями; то, что там написано
                 // (обложка, год, состояние, размер), превосходит то, что было на окне.
-                let described = value
-                    .get("playlist")
-                    .and_then(model::parse_album)
-                    .filter(|p| p.id() == album.id())
-                    .map(|p| album.merging_access_metadata(&Album { access_key: None, ..p }))
-                    .unwrap_or_else(|| album.clone());
-                let audios = match value.get("audios") {
-                    Some(Value::Array(list)) => Some(list.clone()),
-                    Some(Value::Null) => Some(Vec::new()),
-                    _ => None,
+                let described = match value.get("playlist").filter(|p| !p.is_null()) {
+                    None => album.clone(),
+                    Some(p) => {
+                        let description = model::parse_album(p)
+                            .filter(|p| p.owner_id == album.owner_id && p.album_id == album.album_id)
+                            .ok_or_else(|| Error::Format("execute.getPlaylist: wrong playlist".into()))?;
+                        album.merging_access_metadata(&Album { access_key: None, ..description })
+                    }
                 };
+                let rows: &[Value] = match value.get("audios") {
+                    Some(Value::Array(rows)) => rows,
+                    Some(Value::Null) => &[],
+                    _ => return Err(Error::Format("execute.getPlaylist: missing audio list".into())),
+                };
+                let raw = rows.len() as u32; // bounded by MAX_API_BYTES
                 let mut tracks = Vec::new();
-                match &audios {
-                    Some(list) => list.iter().for_each(|v| collect_tracks(v, user, &mut tracks)),
-                    None => collect_tracks(&value, user, &mut tracks),
-                }
-                let tracks = dedupe(tracks);
-                if !tracks.is_empty() {
-                    let raw = audios.as_ref().map(Vec::len).unwrap_or(tracks.len()) as u32;
-                    let consumed = offset + raw;
-                    let known_more = described.count > consumed;
-                    let unknown_more = described.count == 0 && raw >= count;
-                    let total = if described.count > 0 { described.count } else { offset + tracks.len() as u32 };
-                    let next_offset = (known_more || unknown_more).then_some(consumed);
-                    return Ok(AlbumTracks { album: described, tracks: Page { items: tracks, total, next_offset } });
-                }
+                for row in rows { collect_tracks(row, user, &mut tracks); }
+                let consumed = offset.saturating_add(raw);
+                let total = described.count.max(consumed);
+                let more = described.count > consumed || (described.count == 0 && raw >= count);
+                let next_offset = offset.checked_add(raw).filter(|next| raw > 0 && *next > offset && more);
+                return Ok(AlbumTracks { album: described, tracks: Page { items: dedupe(tracks), total, next_offset } });
             }
-            Err(error) if is_fatal(&error) || is_access_denied(&error) => return Err(error),
-            // Более старые сессии могут отклонять execute.getPlaylist; простой запрос альбома ниже все
-            // еще работает для них.
-            Err(error) => log::debug!("execute.getPlaylist: {}, trying audio.get", error.kind()),
+            // Only a genuinely unsupported method has a compatibility fallback.
+            Err(Error::Vk { code: 3, .. }) => {}
+            Err(error) => return Err(error),
         }
         let mut params = vec![
             ("owner_id", album.owner_id.to_string()),
@@ -998,31 +1045,7 @@ impl VkClient {
             params.push(("access_key", key.to_string()));
         }
         let value = self.call(session, "audio.get", &params)?;
-        Ok(AlbumTracks { album: album.clone(), tracks: tracks_page(&value, offset, user) })
-    }
-
-    /// Находит `access_key` для `album`: `audio.getPlaylistById`, когда ключ или владелец человека
-    /// делают это возможным, в противном случае лучшее совпадение среди результатов
-    /// `audio.searchAlbums` для его названия и исполнителя.
-    fn resolve_album_access_key(&self, session: &Session, album: &Album, force_search: bool) -> Result<Option<Album>> {
-        if !force_search && album.usable_access_key().is_some() {
-            return Ok(Some(album.clone()));
-        }
-        if album.usable_access_key().is_some() || album.owner_id > 0 {
-            if let Ok(detailed) = self.playlist_by_id(session, album) {
-                return Ok(Some(album.merging_access_metadata(&detailed)));
-            }
-        }
-        let mut candidates: Vec<Album> = Vec::new();
-        for query in album_search_queries(album) {
-            let page = self.search_albums(session, &query, 0, 30)?;
-            for item in page.items {
-                if !candidates.iter().any(|c| c.id() == item.id()) {
-                    candidates.push(item);
-                }
-            }
-        }
-        Ok(preferred_album_match(&candidates, album).map(|found| album.merging_access_metadata(found)))
+        Ok(AlbumTracks { album: album.clone(), tracks: tracks_page(&value, offset, user)? })
     }
 
     pub fn playlist_by_id(&self, session: &Session, album: &Album) -> Result<Album> {
@@ -1031,61 +1054,9 @@ impl VkClient {
             params.push(("access_key", key.to_string()));
         }
         let value = self.call(session, "audio.getPlaylistById", &params)?;
-        model::parse_album(&value).ok_or_else(|| Error::Format("audio.getPlaylistById".into()))
-    }
-
-    /// Когда методы списка воспроизведения запрещают доступ, пригодный для использования список треков
-    /// перестраивается из общедоступных результатов `audio.search`, принадлежащих альбому.
-    fn album_tracks_via_search(&self, session: &Session, album: &Album, offset: u32, count: u32) -> Result<Page<Track>> {
-        let mut collected: Vec<Track> = Vec::new();
-        let append = |collected: &mut Vec<Track>, tracks: Vec<Track>, soft_artist_match: bool| {
-            for track in tracks {
-                let matches = track_belongs(&track, album) || (soft_artist_match && artist_matches(&track, album));
-                if matches && !collected.iter().any(|t| t.id() == track.id()) {
-                    collected.push(track);
-                }
-            }
-        };
-        let wanted = (count + offset).max(40) as usize;
-        for query in album_search_queries(album) {
-            let page = self.search(session, &query, 0, 100)?;
-            // Поиск часто не учитывает `album_title`; для запроса, в котором уже назван альбом,
-            // достаточно сопоставления исполнителя.
-            let names_title = model::is_usable_title(&album.title) && fold(&query).contains(&fold(&album.title));
-            append(&mut collected, page.items, names_title);
-            if collected.len() >= wanted {
-                break;
-            }
-        }
-        // Ключ, который нашелся при поиске, все-таки может открыть плейлист.
-        if collected.len() < 8 && album.usable_access_key().is_some() {
-            if let Ok(found) = self.fetch_album_tracks(session, album, 0, (count + offset).max(100)) {
-                append(&mut collected, found.tracks.items, false);
-            }
-        }
-        // Собственные треки исполнителя являются вторым общедоступным источником, когда поиск названий
-        // скуден.
-        if collected.len() < 8 {
-            if let Some(name) = album.artist_names().next() {
-                let artist = self.search_artists(session, name, 0, 5).ok().and_then(|list| list.into_iter().next());
-                if let Some(page) = artist.and_then(|a| self.artist_tracks(session, &a.id, 0, 100).ok()) {
-                    append(&mut collected, page.items, false);
-                }
-            }
-        }
-        // В крайнем случае: хиты, соответствующие исполнителю, только по заголовку, а в противном
-        // случае - лучшие хиты, поэтому известное название не открывается пустым.
-        if collected.is_empty() && model::is_usable_title(&album.title) {
-            let page = self.search(session, &album.title, 0, 100)?;
-            append(&mut collected, page.items.clone(), true);
-            if collected.is_empty() {
-                collected = dedupe(page.items).into_iter().take(count as usize).collect();
-            }
-        }
-        if collected.is_empty() {
-            return Err(Error::Format("album: nothing found".into()));
-        }
-        Ok(slice_page(collected, offset, count))
+        model::parse_album(&value)
+            .filter(|p| p.owner_id == album.owner_id && p.album_id == album.album_id)
+            .ok_or_else(|| Error::Format("audio.getPlaylistById: wrong playlist".into()))
     }
 
     /// Сохраняет релиз в альбомы пользователя или удаляет его. VK не ​​имеет `audio.unfollowPlaylist`:
@@ -1148,17 +1119,17 @@ pub struct AlbumTracks {
 }
 
 /// Что показывает экран альбома вместо собственного текста отказа VK.
-const ALBUM_DENIED: &str = "Could not load this album's tracks. Try again or find it in search.";
-
 /// Сбои, при которых никакой резервный вариант не может помочь: мертвый сеанс или отсутствие сети.
 fn is_fatal(error: &Error) -> bool {
-    matches!(error, Error::Unauthorized | Error::Offline | Error::Timeout | Error::Transport(_) | Error::Cancelled)
+    is_access_denied(error) || matches!(error, Error::Unauthorized | Error::Offline | Error::Timeout | Error::Transport(_) | Error::Cancelled
+        | Error::RetryAfter { .. } | Error::Http(401 | 403 | 408 | 429 | 500 | 502..=504)
+        | Error::Vk { code: 6 | 9 | 10 | 14 | 17 | 28, .. })
 }
 
 /// VK отказывается от аудио из чужого плейлиста.
 fn is_access_denied(error: &Error) -> bool {
     let Error::Vk { code, message } = error else { return false };
-    if matches!(code, 15 | 201 | 203 | 204) {
+    if matches!(code, 7 | 15 | 201 | 203 | 204) {
         return true;
     }
     let lower = message.to_lowercase();
@@ -1168,8 +1139,8 @@ fn is_access_denied(error: &Error) -> bool {
 fn slice_page<T>(all: Vec<T>, offset: u32, count: u32) -> Page<T> {
     let total = all.len() as u32;
     let items: Vec<T> = all.into_iter().skip(offset as usize).take(count as usize).collect();
-    let consumed = offset + items.len() as u32;
-    Page { items, total, next_offset: (consumed < total).then_some(consumed) }
+    let next_offset = model::next_offset(offset, items.len() as u32, total);
+    Page { items, total, next_offset }
 }
 
 fn dedupe_by<T, K: Eq + std::hash::Hash>(items: Vec<T>, key: impl Fn(&T) -> K) -> Vec<T> {
@@ -1180,10 +1151,6 @@ fn dedupe_by<T, K: Eq + std::hash::Hash>(items: Vec<T>, key: impl Fn(&T) -> K) -
 /// Нижний регистр, обрезанный, ё как е: для сравнения имен VK пишется свободно.
 fn fold(text: &str) -> String {
     text.trim().to_lowercase().replace('ё', "е")
-}
-
-fn names_match(a: &str, b: &str) -> bool {
-    a == b || a.contains(b) || b.contains(a)
 }
 
 /// Исполнитель из поиска для использования имени: точное совпадение, иначе одна из частей коллаборации,
@@ -1244,7 +1211,7 @@ fn artist_album_page(list: Vec<Album>, list_total: Option<u32>, catalog: Vec<Alb
                 None => album,
             })
             .collect();
-        let total = list_total.unwrap_or(offset + received + u32::from(received >= count));
+        let total = list_total.unwrap_or(offset.saturating_add(received).saturating_add(u32::from(received >= count)));
         return Page { items, total, next_offset: model::next_offset(offset, received, total) };
     }
     slice_page(catalog, offset, count)
@@ -1546,80 +1513,6 @@ fn looks_like_followed_album(entry: &&Value) -> bool {
     1 + u32::from(dated) + u32::from(typed) >= 2
 }
 
-/// Поисковые запросы, по которым можно найти альбом: "title artist", "artist title", название,
-/// исполнитель.
-fn album_search_queries(album: &Album) -> Vec<String> {
-    let title = album.title.trim();
-    let artist = album.artist_names().next().map(str::trim).unwrap_or("");
-    let mut queries = Vec::new();
-    if model::is_usable_title(title) && !artist.is_empty() {
-        queries.push(format!("{title} {artist}"));
-        queries.push(format!("{artist} {title}"));
-    }
-    if model::is_usable_title(title) {
-        queries.push(title.to_string());
-    }
-    if !artist.is_empty() {
-        queries.push(artist.to_string());
-    }
-    dedupe_by(queries, |q| q.to_lowercase())
-}
-
-/// Результатом поиска является `album`: тот же идентификатор (с ключом, если он есть), в противном
-/// случае то же название одного из его исполнителей, в противном случае то же название, сначала
-/// результаты с ключом.
-fn preferred_album_match<'a>(candidates: &'a [Album], album: &Album) -> Option<&'a Album> {
-    let keyed = |a: &&Album| a.usable_access_key().is_some();
-    let same: Vec<&Album> = candidates.iter().filter(|c| c.id() == album.id()).collect();
-    if let Some(found) = same.iter().copied().find(keyed).or(same.first().copied()) {
-        return Some(found);
-    }
-    let title = fold(&album.title);
-    if title.is_empty() {
-        return candidates.iter().find(keyed);
-    }
-    let hints: Vec<String> = album.artist_names().map(fold).filter(|h| !h.is_empty()).collect();
-    let titled: Vec<&Album> = candidates.iter().filter(|c| names_match(&fold(&c.title), &title)).collect();
-    if !hints.is_empty() {
-        let by_artist: Vec<&Album> = titled
-            .iter()
-            .copied()
-            .filter(|c| c.artist_names().any(|name| hints.iter().any(|h| names_match(&fold(name), h))))
-            .collect();
-        if let Some(found) = by_artist.iter().copied().find(keyed).or(by_artist.first().copied()) {
-            return Some(found);
-        }
-    }
-    titled.iter().copied().find(keyed).or(titled.first().copied()).or_else(|| candidates.iter().find(keyed))
-}
-
-/// Поисковый результат попадает на `album`, когда VK говорит об этом, или когда название его альбома
-/// совпадает, а также совпадает с исполнителем (или в названии альбома нет названия).
-fn track_belongs(track: &Track, album: &Album) -> bool {
-    if track.album.as_ref().is_some_and(|r| r.album_id == album.album_id && r.owner_id == album.owner_id) {
-        return true;
-    }
-    let title = fold(&album.title);
-    let track_album = fold(track.album_title.as_deref().unwrap_or(""));
-    if title.is_empty() || track_album.is_empty() || !names_match(&track_album, &title) {
-        return false;
-    }
-    artist_matches(track, album) || album.artists.is_empty()
-}
-
-fn artist_matches(track: &Track, album: &Album) -> bool {
-    let hints: Vec<String> = album.artist_names().map(fold).filter(|h| !h.is_empty()).collect();
-    if hints.is_empty() {
-        return true;
-    }
-    let artist = fold(&track.artist);
-    hints.iter().any(|h| artist.contains(h.as_str()) || h.contains(artist.as_str()))
-}
-
-fn sleep(seconds: f64) {
-    std::thread::sleep(Duration::from_secs_f64(seconds));
-}
-
 fn dedupe(tracks: Vec<Track>) -> Vec<Track> {
     let mut seen = std::collections::HashSet::new();
     tracks.into_iter().filter(|t| seen.insert(t.id())).collect()
@@ -1765,23 +1658,19 @@ fn mix_cover(object: &serde_json::Map<String, Value>) -> Option<String> {
     ["thumbs", "images", "photos"].iter().find_map(|key| object.get(*key).and_then(Value::as_array)).and_then(from_list)
 }
 
-fn tracks_page(value: &Value, offset: u32, user: Option<i64>) -> Page<Track> {
-    let (entries, raw_count) = collect_entries(value);
+fn tracks_page(value: &Value, offset: u32, user: Option<i64>) -> Result<Page<Track>> {
+    let (entries, raw_count) = collect_entries(value)?;
     let items: Vec<Track> = entries.iter().filter_map(|e| model::parse_track(e, user)).collect();
-    let total = value.get("count").and_then(model::int).map(|n| n.max(0) as u32).unwrap_or(offset + raw_count);
-    Page { items, total, next_offset: model::next_offset(offset, raw_count, total) }
+    let total = value.get("count").and_then(model::count_u32).unwrap_or(offset.saturating_add(raw_count));
+    Ok(Page { items, total, next_offset: model::next_offset(offset, raw_count, total) })
 }
 
 /// Записи ответа списка и количество необработанных записей, которые он содержал. Ответом будет
 /// `{count, items:[…]}` или, для некоторых методов, пустой массив.
-fn collect_entries(value: &Value) -> (Vec<Value>, u32) {
-    let list = match value {
-        Value::Array(list) => list.clone(),
-        Value::Object(_) => value.get("items").and_then(Value::as_array).cloned().unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    let raw = list.len() as u32;
-    (list, raw)
+fn collect_entries(value: &Value) -> Result<(&[Value], u32)> {
+    let list = value.as_array().or_else(|| value.get("items").and_then(Value::as_array))
+        .ok_or_else(|| Error::Format("missing API items list".into()))?;
+    Ok((list, list.len() as u32)) // bounded by MAX_API_BYTES
 }
 
 #[cfg(test)]
@@ -1823,7 +1712,11 @@ mod tests {
         assert!(VkClient::with_base("https://api.vk.ru").is_ok());
         assert!(VkClient::with_base("http://api.vk.ru").is_err());
         assert!(VkClient::with_base("http://127.0.0.1:8080").is_ok());
-        assert!(VkClient::with_base("file:///tmp").is_err());
+        assert!(VkClient::with_base("http://[::1]:8080").is_ok());
+        for base in ["file:///tmp", "https://example.invalid/?unexpected=test",
+            "https://example.invalid#fragment", "https://name:hidden@example.invalid"] {
+            assert!(VkClient::with_base(base).is_err());
+        }
     }
 
     #[test]
@@ -1833,10 +1726,6 @@ mod tests {
         for bad in ["", "../x", "audio.get/../../y", "https://evil.example/", "a b", "audio.get?x=1"] {
             assert!(c.url(bad).is_err(), "{bad}");
         }
-    }
-
-    fn album(json: serde_json::Value) -> Album {
-        model::parse_album(&json).unwrap()
     }
 
     #[test]
@@ -1851,47 +1740,13 @@ mod tests {
     }
 
     #[test]
-    fn album_search_queries_and_the_preferred_match() {
-        let wanted = album(json!({"id": 1, "owner_id": -2, "title": "Раскраски", "main_artists": [{"name": "Монеточка"}]}));
-        assert_eq!(album_search_queries(&wanted), ["Раскраски Монеточка", "Монеточка Раскраски", "Раскраски", "Монеточка"]);
-        let untitled = album(json!({"id": 1, "owner_id": -2, "title": "unnamed"}));
-        assert!(album_search_queries(&untitled).is_empty());
-
-        let candidates = vec![
-            album(json!({"id": 5, "owner_id": -9, "title": "Раскраски", "main_artists": [{"name": "Кто-то"}], "access_key": "x"})),
-            album(json!({"id": 6, "owner_id": -9, "title": "Раскраски (Deluxe)", "main_artists": [{"name": "Монеточка"}]})),
-            album(json!({"id": 7, "owner_id": -9, "title": "Раскраски", "main_artists": [{"name": "Монеточка"}], "access_key": "y"})),
-        ];
-        assert_eq!(preferred_album_match(&candidates, &wanted).unwrap().album_id, 7, "title, artist and a key");
-        let same = album(json!({"id": 1, "owner_id": -2, "title": "Другое", "access_key": "z"}));
-        assert_eq!(preferred_album_match(&[candidates[0].clone(), same], &wanted).unwrap().album_id, 1, "the same id wins");
-        assert!(preferred_album_match(&[], &wanted).is_none());
-    }
-
-    #[test]
-    fn search_hits_belong_to_an_album_by_locator_or_by_title_and_artist() {
-        let wanted = album(json!({"id": 1, "owner_id": -2, "title": "Раскраски", "main_artists": [{"name": "Монеточка"}]}));
-        let track = |extra: serde_json::Value| {
-            let mut v = json!({"id": 3, "owner_id": 4, "artist": "Монеточка", "title": "t"});
-            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            model::parse_track(&v, None).unwrap()
-        };
-        assert!(track_belongs(&track(json!({"album": {"id": 1, "owner_id": -2}})), &wanted));
-        assert!(track_belongs(&track(json!({"album_title": "раскраски для взрослых"})), &wanted));
-        assert!(!track_belongs(&track(json!({"album_title": "Другой"})), &wanted));
-        assert!(!track_belongs(&track(json!({"album_title": "Раскраски", "artist": "Кто-то"})), &wanted));
-        assert!(!track_belongs(&track(json!({})), &wanted), "no album title, no locator");
-        assert!(artist_matches(&track(json!({"artist": "Монеточка, Noize MC"})), &wanted));
-    }
-
-    #[test]
     fn denied_and_fatal_errors_are_told_apart() {
         for code in [15, 201, 203, 204] {
             assert!(is_access_denied(&Error::Vk { code, message: String::new() }));
         }
         assert!(is_access_denied(&Error::Vk { code: 7, message: "Permission to perform this action is denied".into() }));
         assert!(!is_access_denied(&Error::Vk { code: 3, message: "Unknown method passed".into() }));
-        assert!(is_fatal(&Error::Offline) && is_fatal(&Error::Unauthorized) && !is_fatal(&Error::Http(500)));
+        assert!(is_fatal(&Error::Offline) && is_fatal(&Error::Unauthorized) && is_fatal(&Error::Http(500)) && !is_fatal(&Error::Http(501)));
     }
 
     #[test]

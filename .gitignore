@@ -1,6 +1,9 @@
 target/
 node_modules/
 *.log
+/compose/.gradle/
+/compose/.kotlin/
+/compose/**/build/
 
 # Never commit signing keys
 *.jks

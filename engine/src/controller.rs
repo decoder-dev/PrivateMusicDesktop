@@ -171,6 +171,10 @@ enum Class {
     Fatal,
 }
 
+fn is_output_failure(message: &str) -> bool {
+    message.contains("audio output") || message.starts_with("audio device")
+}
+
 fn classify(error: &Error) -> Class {
     match error {
         Error::Timeout | Error::Offline | Error::Transport(_) => Class::Connectivity,
@@ -178,7 +182,7 @@ fn classify(error: &Error) -> Class {
         Error::RetryAfter { .. } => Class::Connectivity,
         // 9.06.10: слишком много запросов, контроль флуда, внутренняя ошибка VK.
         Error::Vk { code: 6 | 9 | 10, .. } => Class::Connectivity,
-        Error::Stream(message) if message.contains("audio output") || message.starts_with("audio device") => Class::Connectivity,
+        Error::Stream(message) if is_output_failure(message) => Class::Connectivity,
         Error::Http(_) | Error::Stream(_) => Class::Content,
         _ => Class::Fatal,
     }
@@ -189,7 +193,7 @@ fn what(error: &Error) -> String {
     match error {
         Error::Http(status) => status.to_string(),
         Error::Stream(message) => {
-            let category = if message.contains("audio output") || message.starts_with("audio device") { "audio output unavailable" }
+            let category = if is_output_failure(message) { "audio output unavailable" }
                 else if message.starts_with("decoder:") { "audio decoding failed" }
                 else if message.contains("size limit") { "stream size limit" }
                 else if message.contains("playlist") { "invalid playlist" }
@@ -206,12 +210,25 @@ fn what(error: &Error) -> String {
     }
 }
 
+/// Shared only by the speculative worker and a play request selecting that same track.
+/// OnceLock publishes one response without holding the controller lock during IO.
+struct PreparedLookup {
+    id: String,
+    epoch: u64,
+    result: Arc<OnceLock<crate::Result<Track>>>,
+}
+
 struct Inner {
     prefetch: bool,
     advance_on_error: bool,
     prefer_high_quality: bool,
     prepared_tag: Option<(String,String,u64)>,
+    prepared_lookup: Option<PreparedLookup>,
     preparation_generation:u64,
+    /// Fences native callbacks from a previous play or seek of even the same track ID.
+    audio_scope: u64,
+    /// A native Play was issued; a queue awaiting a URL has no decoder to seek.
+    audio_requested: bool,
     sleep_end: bool,
     user_paused: bool,
     queue: Queue,
@@ -321,6 +338,10 @@ impl Inner {
         }
     }
 
+    fn matches_audio_scope(&self, scope: u64) -> bool {
+        self.audio_scope == scope
+    }
+
     fn has_active_track(&self, id: &str) -> bool {
         // The old audio session can report one last event after a checkpoint was restored
         // on the same track. An explicitly paused idle queue must keep its saved position.
@@ -344,6 +365,18 @@ impl Shared {
 
     fn remote(&self) -> &Remote {
         self.remote.get().expect("controller is fully built")
+    }
+
+    fn stop_audio(&self, inner: &mut Inner) {
+        inner.audio_scope = inner.audio_scope.wrapping_add(1);
+        inner.audio_requested = false;
+        self.remote().stop();
+    }
+
+    fn play_audio(&self, inner: &mut Inner, track: &Track, url: &str, start: f64, config: FetchConfig) {
+        inner.audio_scope = inner.audio_scope.wrapping_add(1);
+        inner.audio_requested = true;
+        self.remote().play_scoped(inner.audio_scope, &track.id(), url, f64::from(track.duration), start, config);
     }
 
     /// Запускает `f` под блокировкой, затем выдает то, что вернул после разблокировки.
@@ -371,22 +404,40 @@ impl Shared {
     fn prepare_next(self:&Arc<Self>,inner:&mut Inner){
         // Called on every position report on the audio thread: inspecting the next
         // entry must stay constant-time even for a library-sized queue.
-        let track=if inner.prefetch && !inner.sleep_end && !inner.user_paused && inner.status==Status::Playing {inner.queue.peek_next(true)}else{None};
+        let track=if inner.prefetch && !inner.sleep_end && !inner.user_paused && matches!(inner.status, Status::Playing | Status::Buffering) {inner.queue.peek_next(true)}else{None};
         let tag=track.and_then(|track|inner.queue.current().map(|current|(current.id(),track.id(),inner.network_epoch)));
         if tag==inner.prepared_tag{return;}
         let track=track.cloned();
         inner.prepared_tag=tag.clone();
+        inner.prepared_lookup=None;
         inner.preparation_generation=inner.preparation_generation.wrapping_add(1);
         let generation=inner.preparation_generation;
         self.remote().send(crate::audio::Command::ClearPrepared);
         let Some(track)=track else{return};
         let config=self.fetch_config(inner);let session=inner.session.clone();
         let downloaded=self.offline.get().and_then(|offline|offline.address(&track.id()));
+        if track.is_local() && downloaded.is_none() { return; }
         let stale=self.is_stale(inner,&track);
+        let remote_lookup = if downloaded.is_none() && (stale || track.stream_url.is_none()) && session.is_some() {
+            let result = Arc::new(OnceLock::new());
+            inner.prepared_lookup = Some(PreparedLookup { id: track.id(), epoch: inner.network_epoch, result: result.clone() });
+            Some(result)
+        } else {
+            None
+        };
         let weak=Arc::downgrade(self);
         std::thread::spawn(move||{
             let Some(shared)=weak.upgrade()else{return};
-            let resolved=if let Some(address)=downloaded{Ok((track.clone(),address))}else if !stale && track.stream_url.is_some(){Ok((track.clone(),track.stream_url.clone().unwrap_or_default()))}else if let Some(session)=session{shared.client.refreshed_track_once(&session,&track).and_then(|fresh|fresh.stream_url.clone().map(|url|(fresh,url)).ok_or(Error::InvalidRequest))}else{Err(Error::Unauthorized)};
+            let resolved = if let Some(address) = downloaded {
+                Ok((track.clone(), address))
+            } else if let Some(url) = track.stream_url.as_ref().filter(|_| !stale) {
+                Ok((track.clone(), url.clone()))
+            } else if let (Some(session), Some(lookup)) = (session, remote_lookup) {
+                lookup.get_or_init(|| shared.client.refreshed_track_once(&session, &track)).clone()
+                    .and_then(|fresh| fresh.stream_url.clone().map(|url| (fresh, url)).ok_or(Error::Unavailable))
+            } else {
+                Err(Error::Unauthorized)
+            };
             match resolved{
                 Ok((fresh,url))=>shared.with(|inner,_|{
                     if inner.prepared_tag!=tag || inner.preparation_generation!=generation{return;}
@@ -419,7 +470,7 @@ impl Shared {
         self.maybe_refill(inner);
         let Some(track) = inner.queue.current().cloned() else {
             inner.status = Status::Idle;
-            self.remote().stop();
+            self.stop_audio(inner);
             events.push(UiEvent::State(inner.state()));
             return;
         };
@@ -444,7 +495,14 @@ impl Shared {
             // Никаких учетных данных, никакой сети: ничего о VPNs его не касается.
             inner.source_offline = true;
             let config = self.fetch_config(inner);
-            self.remote().play(&track.id(), &address, f64::from(track.duration), start, config);
+            self.play_audio(inner, &track, &address, start, config);
+            return;
+        }
+        if track.is_local() {
+            // Imported files do not have a VK identity. A missing file must not start a
+            // network lookup (or sign out the user if there is no remote session).
+            inner.source_offline = true;
+            self.fail_track_in(inner, events, &track, Error::Unavailable);
             return;
         }
         inner.source_offline = false;
@@ -452,10 +510,13 @@ impl Shared {
         match track.stream_url.clone() {
             Some(url) if !self.is_stale(inner, &track) => {
                 let config = self.fetch_config(inner);
-                self.remote().play(&track.id(), &url, f64::from(track.duration), start, config);
+                self.play_audio(inner, &track, &url, start, config);
             }
             // Адрес отсутствует или адрес был решен до изменения сети.
             _ => {
+                // Stop the previous stream immediately, rather than letting it continue while
+                // the new track's address is being resolved.
+                self.stop_audio(inner);
                 inner.pending_start = start;
                 self.refresh_then_play(inner, track)
             }
@@ -483,9 +544,15 @@ impl Shared {
         inner.refreshed.insert(track.id());
         let token = inner.recovery_token;
         let epoch = inner.network_epoch;
+        let prepared = inner.prepared_lookup.take()
+            .filter(|p| p.epoch == epoch && p.id == track.id() && !matches!(p.result.get(), Some(Err(_))));
         let shared = self.clone();
         std::thread::spawn(move || {
-            let mut result = shared.client.refreshed_track_once(&session, &track);
+            let resolve = || shared.client.refreshed_track_once(&session, &track);
+            let mut result = match prepared {
+                Some(lookup) => lookup.result.get_or_init(resolve).clone(),
+                None => resolve(),
+            };
             // Токен с истекшим сроком действия обновляется из сохраненного файла cookie и не
             // рассматривается как выход из системы, как и собственные вызовы приложения.
             if result == Err(Error::Unauthorized) {
@@ -516,13 +583,18 @@ impl Shared {
                     let config = shared.fetch_config(inner);
                     let start = std::mem::take(&mut inner.pending_start);
                     if let Some(url) = &fresh.stream_url {
-                        shared.remote().play(&fresh.id(), url, f64::from(fresh.duration), start, config);
+                        shared.play_audio(inner, &fresh, url, start, config);
+                        events.push(UiEvent::State(inner.state()));
+                    } else {
+                        // A successful HTTP/JSON response alone is not a playable track.
+                        inner.pending_start = start;
+                        let next = shared.clone();
+                        std::thread::spawn(move || next.stream_failed_at(track, Error::Unavailable, token, None));
                     }
-                    events.push(UiEvent::State(inner.state()));
                 },
                 Err(error) => {
                     let next = shared.clone();
-                    std::thread::spawn(move || next.stream_failed_at(track, error, Some(token)));
+                    std::thread::spawn(move || next.stream_failed_at(track, error, token, None));
                 }
                 }
             });
@@ -643,7 +715,7 @@ impl Shared {
             // офлайн-копии навсегда предпочитает сеть.
             inner.refreshed.clear();
             inner.status = Status::Idle;
-            self.remote().stop();
+            self.stop_audio(inner);
             events.push(UiEvent::State(inner.state()));
         }
     }
@@ -677,33 +749,33 @@ impl Shared {
     /// Не удалось получить, декодировать или разрешить поток. Принимает решение между его исцелением
     /// (свежие URL, новые соединения, откат), пропуском мертвого трека и паузой с повторной попыткой
     /// после достижения границы.
-    fn stream_failed(self: &Arc<Self>, track: Track, error: Error) {
-        self.stream_failed_at(track, error, None);
-    }
-
-    fn stream_failed_at(self: &Arc<Self>, track: Track, error: Error, token: Option<u64>) {
+    fn stream_failed_at(self: &Arc<Self>, track: Track, error: Error, token: u64, scope: Option<u64>) {
         let policy = self.policy();
         self.with(|inner, events| {
-            if token.is_some_and(|token| inner.recovery_token != token)
+            if inner.recovery_token != token || scope.is_some_and(|scope| !inner.matches_audio_scope(scope))
                 || inner.queue.current().map(Track::id) != Some(track.id()) {
                 return;
             }
             if inner.user_paused {
                 inner.pending_start = inner.position;
                 inner.status = Status::Idle;
-                self.remote().stop();
+                self.stop_audio(inner);
                 events.push(UiEvent::State(inner.state()));
                 return;
             }
             // Удалите застрявший decoder/download, прежде чем запрашивать еще один URL. Поздняя неудача
             // не должна расходовать бюджет повторных попыток новой попытки.
-            self.remote().stop();
+            self.stop_audio(inner);
             // Ожидание, запрошенное сервером, не является зависшим декодером.
             self.cancel_stall_wait();
             inner.stall_token += 1;
             // Загруженная копия, которую невозможно прочитать: получите ее один раз с VK.
-            if std::mem::take(&mut inner.source_offline) {
-                if inner.session.is_some() && !inner.refreshed.contains(&track.id()) && matches!(error, Error::Stream(_) | Error::Http(_)) {
+            let retry_local_output = inner.source_offline && matches!(&error, Error::Stream(message)
+                if is_output_failure(message));
+            if inner.source_offline && !retry_local_output {
+                inner.source_offline = false;
+                if !track.is_local() && classify(&error) != Class::Connectivity && inner.session.is_some()
+                    && !inner.refreshed.contains(&track.id()) && matches!(error, Error::Stream(_) | Error::Http(_)) {
                     inner.pending_start = inner.position;
                     self.refresh_then_play(inner, track);
                 } else {
@@ -712,7 +784,7 @@ impl Shared {
                 return;
             }
             let class = classify(&error);
-            if inner.session.is_none() || class == Class::Fatal {
+            if (inner.session.is_none() && !retry_local_output) || class == Class::Fatal {
                 self.fail_track_in(inner, events, &track, error);
                 return;
             }
@@ -747,7 +819,7 @@ impl Shared {
                 inner.gave_up = true;
                 inner.pending_start = inner.position;
                 inner.status = Status::Idle;
-                self.remote().stop();
+                self.stop_audio(inner);
                 events.push(UiEvent::Error { kind: error.kind().to_string(), message: error.to_string() });
                 // Только реальный сбой соединения указывает на сеть (и VPN); сервис, который продолжает
                 // отвечать на 5хх - другое дело.
@@ -756,8 +828,9 @@ impl Shared {
                 return;
             }
             let announced = match error { Error::RetryAfter { seconds, .. } => Duration::from_secs(seconds), _ => Duration::ZERO };
-            let delay = policy.delay(connectivity, attempt, net::jitter_unit()).max(self.client.cooldown_remaining()).max(announced);
-            log::info!("stream {} → refreshing url (attempt {attempt}/{max}, in {:.1} s)", what(&error), delay.as_secs_f64());
+            let delay = policy.delay(connectivity, attempt, net::jitter_unit());
+            let delay = if retry_local_output { delay } else { delay.max(self.client.cooldown_remaining()).max(announced) };
+            log::info!("playback {}: retry {attempt}/{max} in {:.1} s", what(&error), delay.as_secs_f64());
             events.push(UiEvent::Recovery { phase: RecoveryPhase::Retrying, attempt, max, kind: kind.into(), retry_in_secs:Some(delay.as_secs_f64().ceil() as u64) });
             inner.status = Status::Loading;
             inner.loading_since = Instant::now();
@@ -781,17 +854,28 @@ impl Shared {
             if *cancelled.0 { return; }
             drop(cancelled);
             shared.with(|inner, events| {
-                if inner.recovery_token != token || inner.session.is_none() {
-                    return;
-                }
+                let local_output = inner.source_offline && inner.recovery.as_ref().is_some_and(|r| r.kind == "device");
+                if inner.recovery_token != token || (inner.session.is_none() && !local_output) { return; }
                 let Some(track) = inner.queue.current().cloned().filter(|t| t.id() == track_id) else { return };
                 // Продолжайте там, где сломались, а не с самого начала.
                 inner.pending_start = inner.position;
                 inner.status = Status::Loading;
                 inner.loading_since = Instant::now();
                 events.push(UiEvent::State(inner.state()));
-                shared.refresh_then_play(inner, track);
-                shared.watch_stall(inner, track_id.clone());
+                if local_output {
+                    // A broken output device does not invalidate local media or require a
+                    // network identity. Reopen from disk at the last audible position.
+                    if let Some(address) = shared.offline.get().and_then(|store| store.address(&track_id)) {
+                        let start = std::mem::take(&mut inner.pending_start);
+                        let config = shared.fetch_config(inner);
+                        shared.play_audio(inner, &track, &address, start, config);
+                    } else {
+                        shared.fail_track_in(inner, events, &track, Error::Unavailable);
+                    }
+                } else {
+                    shared.refresh_then_play(inner, track);
+                    shared.watch_stall(inner, track_id.clone());
+                }
             });
         });
     }
@@ -832,7 +916,7 @@ impl Shared {
             });
             if let Some((track, recovery_token)) = stalled {
                 log::warn!("playback stalled for {:.0} s, treating it as a failed stream", after.as_secs_f64());
-                shared.stream_failed_at(track, Error::Timeout, Some(recovery_token));
+                shared.stream_failed_at(track, Error::Timeout, recovery_token, None);
             }
         });
     }
@@ -885,7 +969,7 @@ impl Shared {
             }
             inner.gave_up = false;
             inner.pending_start = inner.position;
-            self.remote().stop();
+            self.stop_audio(inner);
             inner.status = Status::Loading;
             inner.loading_since = Instant::now();
             events.push(UiEvent::State(inner.state()));
@@ -894,11 +978,53 @@ impl Shared {
         });
     }
 
-    fn on_player_event(self: &Arc<Self>, event: PlayerEvent) {
+    fn complete_track(self: &Arc<Self>, inner: &mut Inner, events: &mut Vec<UiEvent>) {
+        inner.audio_requested = false;
+        if std::mem::take(&mut inner.sleep_end) {
+            inner.status = Status::Idle;
+            inner.pending_start = 0.0;
+            self.cancel_recovery(inner, events);
+            self.stop_audio(inner);
+            events.push(UiEvent::SleepTimer { remaining: None, end_of_track: false });
+            events.push(UiEvent::State(inner.state()));
+        } else if inner.user_paused {
+            // An Ended event raced pause. The native session no longer exists, so retain the
+            // queue and current position as a paused idle checkpoint until an explicit resume.
+            inner.status = Status::Idle;
+            inner.pending_start = inner.position;
+            self.cancel_recovery(inner, events);
+            self.stop_audio(inner);
+            events.push(UiEvent::State(inner.state()));
+        } else if inner.queue.advance(true).is_some() {
+            events.push(inner.queue_event());
+            self.start_current(inner, events);
+        } else if inner.radio.as_ref().is_some_and(|r| !r.done) {
+            if let Some(radio) = inner.radio.as_mut() { radio.waiting = true; }
+            inner.status = Status::Loading;
+            inner.position = 0.0;
+            events.push(UiEvent::State(inner.state()));
+            self.maybe_refill(inner);
+        } else {
+            inner.status = Status::Idle;
+            inner.position = 0.0;
+            inner.pending_start = 0.0;
+            self.cancel_recovery(inner, events);
+            events.push(UiEvent::State(inner.state()));
+        }
+    }
+
+    fn on_player_event(self: &Arc<Self>, scope: u64, event: PlayerEvent) {
         match event {
             PlayerEvent::Transition{from,to}=>self.with(|inner,events|{
-                if !inner.has_active_track(&from) { return; }
-                if inner.queue.peek_next(true).map(Track::id).as_deref()!=Some(to.as_str()){self.remote().stop();self.start_current(inner,events);return;}
+                if !inner.matches_audio_scope(scope) || !inner.has_active_track(&from) { return; }
+                // A sleep timer or a pause may be requested after the callback crossed the
+                // boundary but before it acquired the controller lock. Never advance on these.
+                if inner.user_paused || inner.sleep_end ||
+                    inner.queue.peek_next(true).map(Track::id).as_deref()!=Some(to.as_str()) {
+                    self.stop_audio(inner);
+                    self.complete_track(inner, events);
+                    return;
+                }
                 inner.queue.advance(true);inner.position=0.0;inner.pending_start=0.0;inner.duration=inner.queue.current().map(|track|f64::from(track.duration)).unwrap_or_default();inner.status=Status::Playing;
                 inner.prepared_tag=None;
                 inner.source_offline=inner.queue.current().is_some_and(|track|self.offline.get().and_then(|offline|offline.address(&track.id())).is_some());
@@ -908,7 +1034,7 @@ impl Shared {
                 events.push(inner.queue_event());events.push(UiEvent::State(inner.state()));
             }),
             PlayerEvent::Position { track_id, seconds, duration } => self.with(|inner, events| {
-                if inner.has_active_track(&track_id) {
+                if inner.matches_audio_scope(scope) && inner.has_active_track(&track_id) {
                     inner.position = seconds;
                     let probation = self.policy().probation_secs;
                     if inner.recovery.as_ref().and_then(|r| r.probation_from).is_some_and(|from| seconds >= from + probation) {
@@ -926,13 +1052,17 @@ impl Shared {
                 }
             }),
             PlayerEvent::Spectrum { bands } => {
+                if !self.lock().matches_audio_scope(scope) { return; }
                 let bands = bands.iter().map(|b| (b * 1000.0).round() / 1000.0).collect();
                 (self.emit)(UiEvent::Spectrum { bands });
             }
             PlayerEvent::Loading { .. } => {}
             PlayerEvent::Playing { track_id } => self.with(|inner, events| {
-                if inner.has_active_track(&track_id) {
+                if inner.matches_audio_scope(scope) && inner.has_active_track(&track_id) && !inner.user_paused {
                     inner.status = Status::Playing;
+                    inner.pending_start = 0.0;
+                    self.cancel_stall_wait();
+                    inner.stall_token += 1;
                     inner.failures = 0;
                     inner.refreshed.remove(&track_id);
                     let position = inner.position;
@@ -944,14 +1074,14 @@ impl Shared {
                 }
             }),
             PlayerEvent::Paused { track_id } => self.with(|inner, events| {
-                if inner.has_active_track(&track_id) {
+                if inner.matches_audio_scope(scope) && inner.has_active_track(&track_id) && inner.user_paused {
                     inner.status = Status::Paused;
                     events.push(UiEvent::State(inner.state()));
                 }
             }),
             PlayerEvent::Buffering { track_id, on } => self.with(|inner, events| {
-                if inner.queue.current().map(Track::id).as_deref() == Some(track_id.as_str())
-                    && matches!(inner.status, Status::Playing | Status::Buffering)
+                if inner.matches_audio_scope(scope) && !inner.user_paused && inner.has_active_track(&track_id)
+                    && matches!(inner.status, Status::Playing | Status::Buffering | Status::Paused)
                 {
                     inner.status = if on { Status::Buffering } else { Status::Playing };
                     if on && !inner.source_offline {
@@ -963,46 +1093,36 @@ impl Shared {
                     events.push(UiEvent::State(inner.state()));
                 }
             }),
+            PlayerEvent::SeekUnavailable { track_id } => self.with(|inner, events| {
+                if !inner.matches_audio_scope(scope) || !inner.audio_requested || !inner.has_active_track(&track_id) {
+                    return;
+                }
+                // EOF or an output failure won the race with a seek to the outgoing track.
+                // Reopen at the requested position, but never start sound through a pause.
+                inner.pending_start = inner.position;
+                if inner.user_paused {
+                    self.stop_audio(inner);
+                    inner.status = Status::Idle;
+                    events.push(UiEvent::State(inner.state()));
+                } else {
+                    self.start_current(inner, events);
+                }
+            }),
             PlayerEvent::Stopped => {}
             PlayerEvent::Ended { track_id } => self.with(|inner, events| {
-                if !inner.has_active_track(&track_id) {
+                if !inner.matches_audio_scope(scope) || !inner.has_active_track(&track_id) {
                     return;
                 }
-                if std::mem::take(&mut inner.sleep_end) {
-                    inner.status = Status::Idle;
-                    inner.pending_start = 0.0;
-                    self.cancel_recovery(inner, events);
-                    self.remote().stop();
-                    events.push(UiEvent::SleepTimer { remaining: None, end_of_track: false });
-                    events.push(UiEvent::State(inner.state()));
-                    return;
-                }
-                if inner.queue.advance(true).is_some() {
-                    events.push(inner.queue_event());
-                    self.start_current(inner, events);
-                } else if inner.radio.as_ref().is_some_and(|r| !r.done) {
-                    // Бесконечная очередь никогда не заканчивается: ждите следующей страницы.
-                    if let Some(radio) = inner.radio.as_mut() {
-                        radio.waiting = true;
-                    }
-                    inner.status = Status::Loading;
-                    inner.position = 0.0;
-                    events.push(UiEvent::State(inner.state()));
-                    self.maybe_refill(inner);
-                } else {
-                    inner.status = Status::Idle;
-                    inner.position = 0.0;
-                    inner.pending_start = 0.0;
-                    events.push(UiEvent::State(inner.state()));
-                }
+                self.complete_track(inner, events);
             }),
             PlayerEvent::Failed { track_id, error } => {
                 let current = {
                     let inner = self.lock();
-                    inner.queue.current().cloned().filter(|_| inner.has_active_track(&track_id))
+                    inner.queue.current().cloned().filter(|_| inner.matches_audio_scope(scope) && inner.has_active_track(&track_id))
+                        .map(|track| (track, inner.recovery_token))
                 };
-                if let Some(track) = current {
-                    self.stream_failed(track, error);
+                if let Some((track, token)) = current {
+                    self.stream_failed_at(track, error, token, Some(scope));
                 }
             }
         }
@@ -1042,7 +1162,10 @@ impl Controller {
                 advance_on_error:true,
                 prefer_high_quality:true,
                 prepared_tag:None,
+                prepared_lookup:None,
                 preparation_generation:0,
+                audio_scope: 0,
+                audio_requested: false,
                 sleep_end: false,
                 user_paused: false,
                 queue: Queue::default(),
@@ -1081,7 +1204,7 @@ impl Controller {
             sleep_deadline: Mutex::new(None),
         });
         let callback_shared = shared.clone();
-        let player = PlayerHandle::spawn(make_sink, move |event| callback_shared.on_player_event(event));
+        let player = PlayerHandle::spawn_scoped(make_sink, move |scope, event| callback_shared.on_player_event(scope, event));
         let _ = shared.remote.set(player.remote());
         player.set_volume(volume.clamp(0.0, 1.0));
         Self { shared, _player: player }
@@ -1091,6 +1214,8 @@ impl Controller {
         if session.is_none() { let _ = self.set_sleep_timer(None, false); }
         self.shared.with(|inner, events| {
             let signed_out = session.is_none();
+            inner.prepared_lookup = None;
+            inner.prepared_tag = None;
             inner.session = session;
             if signed_out {
                 *self.shared.taste.lock().unwrap_or_else(|p|p.into_inner())=crate::taste::Taste{novelty:50,..Default::default()};
@@ -1098,7 +1223,7 @@ impl Controller {
                 inner.radio = None;
                 inner.queue.clear();
                 inner.status = Status::Idle;
-                self.shared.remote().stop();
+                self.shared.stop_audio(inner);
                 events.push(inner.queue_event());
                 events.push(UiEvent::State(inner.state()));
             }
@@ -1204,7 +1329,7 @@ impl Controller {
             return Err(Error::InvalidRequest);
         }
         self.shared.with(|inner, events| {
-            self.shared.remote().stop();
+            self.shared.stop_audio(inner);
             self.shared.cancel_recovery(inner, events);
             inner.queue = queue;
             inner.radio_generation += 1;
@@ -1263,10 +1388,11 @@ impl Controller {
             inner.refreshed.clear();
             events.push(inner.queue_event());
             if let Some(position) = position {
-                self.shared.remote().stop();
+                self.shared.stop_audio(inner);
                 self.shared.cancel_recovery(inner, events);
                 inner.status = Status::Idle;
-                inner.pending_start = if inner.queue.current().map(Track::id) == selected { position } else { 0.0 };
+                inner.user_paused = true;
+                inner.pending_start = if inner.queue.current().map(Track::id) == selected && position.is_finite() { position.max(0.0) } else { 0.0 };
                 inner.position = inner.pending_start;
                 inner.duration = inner.queue.current().map(|track| f64::from(track.duration)).unwrap_or_default();
                 events.push(UiEvent::State(inner.state()));
@@ -1281,12 +1407,13 @@ impl Controller {
     /// через `position` секунд.
     pub fn load_queue(&self, tracks: Vec<Track>, index: usize, position: f64) {
         self.shared.with(|inner, events| {
-            self.shared.remote().stop();
+            self.shared.stop_audio(inner);
             self.shared.cancel_recovery(inner,events);
             let Inner { queue, rng, .. } = inner;
             queue.replace(tracks, index, rng);
             inner.radio = None;
             inner.status = Status::Idle;
+            inner.user_paused = true;
             inner.pending_start = if position.is_finite() { position.max(0.0) } else { 0.0 };
             inner.position = inner.pending_start;
             inner.duration = inner.queue.current().map(|t| f64::from(t.duration)).unwrap_or(0.0);
@@ -1306,18 +1433,29 @@ impl Controller {
                 self.shared.cancel_recovery(inner, events);
                 inner.pending_start = position;
                 inner.status = Status::Idle;
-                self.shared.remote().stop();
+                self.shared.stop_audio(inner);
                 events.push(UiEvent::State(inner.state()));
             } else {
                 self.shared.cancel_recovery(inner, events);
                 self.shared.remote().pause();
+                if matches!(inner.status, Status::Playing | Status::Buffering) {
+                    inner.status = Status::Paused;
+                    events.push(UiEvent::State(inner.state()));
+                }
             }
         });
     }
 
     pub fn resume(&self) {
-        self.shared.with(|inner, _| inner.user_paused = false);
-        self.shared.remote().resume();
+        self.shared.with(|inner, events| {
+            inner.user_paused = false;
+            match inner.status {
+                Status::Idle if inner.queue.current().is_some() => self.shared.start_current(inner, events),
+                Status::Paused => self.shared.remote().resume(),
+                // A repeated Play while loading/playing must not start a parallel stream.
+                _ => {}
+            }
+        });
     }
 
     pub fn toggle(&self) {
@@ -1341,16 +1479,19 @@ impl Controller {
         if !seconds.is_finite() {
             return;
         }
-        self.shared.remote().seek(seconds);
         self.shared.with(|inner, events| {
-            inner.prepared_tag = None;
-            if inner.queue.current().is_none() {
-                return;
+            let Some(track) = inner.queue.current() else { return };
+            let id = track.id();
+            // Invalidate queued observations before issuing the seek. Do not let a stale
+            // same-track position overwrite the new slider value while decoding catches up.
+            inner.audio_scope = inner.audio_scope.wrapping_add(1);
+            if inner.audio_requested {
+                self.shared.remote().seek_scoped(inner.audio_scope, id, seconds);
             }
             let target = seconds.max(0.0);
             inner.position = if inner.duration > 0.0 { target.min(inner.duration) } else { target };
-            if inner.status == Status::Idle {
-                // Ничего не играет: здесь начинается следующая игра.
+            if matches!(inner.status, Status::Idle | Status::Loading) {
+                // A URL resolution can still be outstanding, or playback can be idle.
                 inner.pending_start = inner.position;
             }
             events.push(UiEvent::State(inner.state()));
@@ -1361,6 +1502,8 @@ impl Controller {
     /// открывается, и воспроизведение продолжается с того места, где оно было.
     pub fn reopen_output(&self) {
         self.shared.with(|inner, events| {
+            inner.audio_scope = inner.audio_scope.wrapping_add(1);
+            inner.audio_requested = false;
             self.shared.remote().reopen_sink();
             let had_track = inner.queue.current().is_some();
             match inner.status {
@@ -1446,7 +1589,7 @@ impl Controller {
                 inner.status = Status::Loading;
                 inner.position = 0.0;
                 inner.pending_start = 0.0;
-                self.shared.remote().stop();
+                self.shared.stop_audio(inner);
                 self.shared.maybe_refill(inner);
                 events.push(UiEvent::State(inner.state()));
             }
@@ -1536,10 +1679,14 @@ impl Controller {
                     if inner.status == Status::Loading {
                         inner.pending_start = inner.position;
                         inner.status = Status::Idle;
-                        shared.remote().stop();
+                        shared.stop_audio(inner);
                         events.push(UiEvent::State(inner.state()));
                     } else {
                         shared.remote().pause();
+                        if matches!(inner.status, Status::Playing | Status::Buffering) {
+                            inner.status = Status::Paused;
+                            events.push(UiEvent::State(inner.state()));
+                        }
                     }
                     events.push(UiEvent::SleepTimer { remaining: None, end_of_track: false });
                 });
@@ -1616,7 +1763,7 @@ impl Controller {
                     events.push(inner.queue_event());
                     inner.status = Status::Idle;
                     inner.position = 0.0;
-                    self.shared.remote().stop();
+                    self.shared.stop_audio(inner);
                     events.push(UiEvent::State(inner.state()));
                     return;
                 }
@@ -1625,7 +1772,7 @@ impl Controller {
             if was_current {
                 if inner.queue.is_empty() {
                     inner.status = Status::Idle;
-                    self.shared.remote().stop();
+                    self.shared.stop_audio(inner);
                     events.push(UiEvent::State(inner.state()));
                 } else {
                     self.shared.start_current(inner, events);
@@ -1645,7 +1792,9 @@ impl Controller {
             }
             inner.status = Status::Idle;
             inner.position = 0.0;
-            self.shared.remote().stop();
+            inner.pending_start = 0.0;
+            inner.user_paused = true;
+            self.shared.stop_audio(inner);
             events.push(UiEvent::State(inner.state()));
         });
     }
@@ -1706,16 +1855,119 @@ mod tests {
         let mut saved = controller.queue_checkpoint().unwrap();
         saved.position = 37.0;
         let track_id = saved.tracks[saved.current].id();
+        let stale_scope = controller.shared.lock().audio_scope;
         controller.restore_checkpoint(saved, None).unwrap();
 
-        controller.shared.on_player_event(PlayerEvent::Position {
+        controller.shared.on_player_event(stale_scope, PlayerEvent::Position {
             track_id: track_id.clone(), seconds: 90.0, duration: 100.0,
         });
-        controller.shared.on_player_event(PlayerEvent::Playing { track_id: track_id.clone() });
-        controller.shared.on_player_event(PlayerEvent::Ended { track_id });
+        controller.shared.on_player_event(stale_scope, PlayerEvent::Playing { track_id: track_id.clone() });
+        controller.shared.on_player_event(stale_scope, PlayerEvent::Ended { track_id });
 
         assert_eq!(controller.state().position, 37.0);
         assert_eq!(controller.state().status, Status::Idle);
+    }
+
+    fn race_controller() -> (Controller, Arc<Mutex<Vec<UiEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let c = Controller::new(VkClient::with_base("http://127.0.0.1:9").unwrap(),
+            || Ok(Box::new(crate::audio::SimulatedSink::new(48_000, 1, 1.0))),
+            move |e| log.lock().unwrap().push(e), 1.0);
+        c.set_transitions(false, false, 0.0);
+        (c, events)
+    }
+
+    fn queue_fixture(id: i64) -> Track {
+        crate::vk::model::parse_track(&serde_json::json!({
+            "id":id,"owner_id":7,"title":"Fixture","artist":"Test","duration":100
+        }), Some(7)).unwrap()
+    }
+
+    #[test]
+    fn explicit_seek_ignores_late_position_failure_and_eof_from_the_same_track() {
+        let (c, events) = race_controller();
+        c.load_queue(vec![queue_fixture(1), queue_fixture(2)], 0, 0.0);
+        let old_scope = c.shared.with(|i, _| { i.status = Status::Playing; i.audio_scope });
+        c.seek(37.0);
+        for event in [
+            PlayerEvent::Position { track_id: "7_1".into(), seconds: 1.0, duration: 100.0 },
+            PlayerEvent::Failed { track_id: "7_1".into(), error: Error::Unavailable },
+            PlayerEvent::Ended { track_id: "7_1".into() },
+        ] { c.shared.on_player_event(old_scope, event); }
+        assert_eq!(c.state().position, 37.0);
+        assert_eq!(c.state().queue_index, Some(0));
+        assert_eq!(c.state().status, Status::Playing);
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, UiEvent::Error { .. })));
+    }
+
+    #[test]
+    fn seeking_a_retired_decoder_while_paused_keeps_the_new_checkpoint_silent() {
+        let (c, log) = race_controller();
+        c.load_queue(vec![queue_fixture(1)], 0, 0.0);
+        c.shared.with(|i, _| {
+            // The final old callback has not reached the controller, but the sink retired.
+            i.audio_requested = true;
+            i.user_paused = true;
+            i.status = Status::Paused;
+        });
+        c.seek(19.0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while c.state().status != Status::Idle {
+            assert!(Instant::now() < deadline, "the native seek must resolve");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let inner = c.shared.lock();
+        assert_eq!(inner.pending_start, 19.0);
+        assert!(inner.user_paused);
+        assert!(!log.lock().unwrap().iter().any(|e| matches!(e, UiEvent::State(s) if s.status == Status::Playing)));
+    }
+
+    #[test]
+    fn decoder_underruns_do_not_cancel_and_duplicate_the_next_track_lookup() {
+        let (c, _) = race_controller();
+        c.load_queue(vec![queue_fixture(1), queue_fixture(2)], 0, 0.0);
+        let scope = c.shared.with(|i, _| {
+            i.prefetch = true;
+            i.user_paused = false;
+            i.status = Status::Playing;
+            i.audio_scope
+        });
+        let generation = c.shared.lock().preparation_generation;
+        for on in [true, false, true, false] {
+            c.shared.on_player_event(scope, PlayerEvent::Buffering { track_id: "7_1".into(), on });
+        }
+        let inner = c.shared.lock();
+        assert_eq!(inner.preparation_generation, generation);
+        assert!(inner.prepared_tag.is_some());
+    }
+
+    #[test]
+    fn transition_at_boundary_cannot_advance_after_pause_or_end_of_track_timer() {
+        for pause in [false, true] {
+            let (c, _) = race_controller();
+            c.load_queue(vec![queue_fixture(1), queue_fixture(2)], 0, 4.0);
+            let scope = c.shared.with(|i, _| { i.status = Status::Playing; i.user_paused = false; i.audio_scope });
+            if pause { c.pause(); } else { c.set_sleep_timer(None, true).unwrap(); }
+            c.shared.on_player_event(scope, PlayerEvent::Transition { from: "7_1".into(), to: "7_2".into() });
+            assert_eq!(c.state().queue_index, Some(0));
+            assert_eq!(c.state().status, Status::Idle);
+            assert_eq!(c.shared.lock().pending_start, if pause { 4.0 } else { 0.0 });
+            assert!(!c.sleep_timer().1);
+        }
+    }
+
+    #[test]
+    fn missing_import_is_an_unavailable_file_not_an_expired_remote_login() {
+        let (c, events) = race_controller();
+        let mut imported = queue_fixture(1);
+        imported.owner_id = 0;
+        c.load_queue(vec![imported], 0, 0.0);
+        c.resume();
+        assert_eq!(c.state().status, Status::Idle);
+        let log = events.lock().unwrap();
+        assert!(log.iter().any(|e| matches!(e, UiEvent::Error { kind, .. } if kind == Error::Unavailable.kind())));
+        assert!(!log.iter().any(|e| matches!(e, UiEvent::SessionExpired)));
     }
 
     fn wait_for_radio(controller: &Controller, predicate: impl Fn(&Inner) -> bool) {
@@ -1754,7 +2006,8 @@ mod tests {
             Ok(vec![])
         }));
         let track_id = controller.state().track.unwrap().id();
-        controller.shared.on_player_event(PlayerEvent::Ended { track_id });
+        let scope = controller.shared.with(|inner, _| { inner.user_paused = false; inner.status = Status::Playing; inner.audio_scope });
+        controller.shared.on_player_event(scope, PlayerEvent::Ended { track_id });
         wait_for_radio(&controller, |inner| inner.radio.as_ref().unwrap().done && inner.status == Status::Idle);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), (radio::ATTEMPTS * radio::MAX_BAD_ROUNDS) as usize);
         assert!(!controller.state().can_next);

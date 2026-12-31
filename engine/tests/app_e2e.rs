@@ -331,3 +331,83 @@ fn token_renewal_preserves_account_when_vk_omits_its_id() {
     let mut old=session("old-token-123456789");old.expires_at=Some(1);app.sign_in(old);
     app.library(0,10).unwrap();assert_eq!(store.load().unwrap().unwrap().user_id,Some(7));
 }
+
+#[test]
+fn explicit_account_replacement_changes_generation_and_discards_old_profile() {
+    let api = FakeApi::start(|_, body, _| {
+        let id = if body.contains("account-new") { 91 } else { 7 };
+        (200, format!(r#"{{"response":[{{"id":{id},"first_name":"Test","last_name":"User"}}]}}"#))
+    });
+    let store = Arc::new(MemoryStore::default());
+    let (app, _) = app(&api.base, "http://127.0.0.1:9/never".into(), store.clone());
+    app.sign_in(session("account-old-123456789"));
+    let before = app.session_state().generation;
+    assert_eq!(app.profile().unwrap().id, 7);
+    let mut new = session("account-new-123456789");
+    new.user_id = None;
+    app.sign_in(new);
+    let after = app.session_state();
+    assert!(after.signed_in && after.generation > before);
+    assert!(after.profile.is_none());
+    assert!(app.history().is_empty());
+    assert_eq!(app.profile().unwrap().id, 91);
+    assert_eq!(app.session_state().generation, after.generation);
+    assert_eq!(store.load().unwrap().unwrap().user_id, Some(91));
+    app.sign_out();
+    assert!(app.session_state().generation > after.generation);
+}
+
+#[test]
+fn failed_secret_deletion_does_not_restore_signed_out_account() {
+    use std::sync::atomic::AtomicBool;
+    struct LockedDelete { data: Arc<MemoryStore>, fail: Arc<AtomicBool> }
+    impl SecretStore for LockedDelete {
+        fn load(&self) -> pm_engine::Result<Option<Session>> { self.data.load() }
+        fn save(&self, s: &Session) -> pm_engine::Result<()> { self.data.save(s) }
+        fn clear(&self) -> pm_engine::Result<()> {
+            if self.fail.load(Ordering::SeqCst) { Err(Error::Transport("locked".into())) } else { self.data.clear() }
+        }
+    }
+    let api = FakeApi::start(|_, _, _| (200, page_json(&[], 0)));
+    let data = Arc::new(MemoryStore::default());
+    data.save(&session("remembered-token-1234")).unwrap();
+    let fail = Arc::new(AtomicBool::new(true));
+    let app = App::new(VkClient::with_base(&api.base).unwrap(),
+        || Ok(Box::new(SimulatedSink::new(44100, 2, 1.0)) as Box<dyn Sink>),
+        Box::new(LockedDelete { data: data.clone(), fail: fail.clone() }), |_| {},
+        AppOptions { watch_network: false, ..AppOptions::default() });
+    app.sign_out();
+    assert!(!app.session_state().signed_in);
+    assert!(!app.session_state().persistent);
+    assert!(data.load().unwrap().is_some());
+    fail.store(false, Ordering::SeqCst);
+    assert!(!app.session_state().signed_in);
+    assert!(app.session_state().persistent);
+    assert!(data.load().unwrap().is_none());
+}
+
+#[test]
+fn mismatched_profile_does_not_become_current_account() {
+    let api = FakeApi::start(|_, _, _| (200, r#"{"response":[{"id":91,"first_name":"Test","last_name":"User"}]}"#.into()));
+    let store = Arc::new(MemoryStore::default());
+    let (app, _) = app(&api.base, "http://127.0.0.1:9/never".into(), store.clone());
+    app.sign_in(session("account-old-123456789"));
+    assert!(matches!(app.profile(), Err(Error::Format(_))));
+    assert!(app.session_state().profile.is_none());
+    assert_eq!(store.load().unwrap().unwrap().user_id, Some(7));
+}
+
+#[test]
+fn token_endpoint_retry_after_blocks_repeat_renewal_and_preserves_session() {
+    let api = FakeApi::start(|_, _, _| (200, page_json(&[], 0)));
+    let token = FakeApi::start_with_headers(|_, _, _| (429, "{}".into(), vec![("Retry-After", "120".into())]));
+    let (app, _) = app(&api.base, format!("{}/?act=web_token", token.base), Arc::new(MemoryStore::default()));
+    let mut stale = session("expired-token-test-1234");
+    stale.expires_at = Some(1);
+    app.sign_in(stale);
+    assert!(matches!(app.library(0, 10), Err(Error::RetryAfter { status: 429, .. })));
+    assert!(matches!(app.library(0, 10), Err(Error::RetryAfter { status: 429, .. })));
+    assert_eq!(token.call_count("web_token"), 1);
+    assert_eq!(api.call_count("/method/"), 0);
+    assert!(app.session_state().signed_in);
+}

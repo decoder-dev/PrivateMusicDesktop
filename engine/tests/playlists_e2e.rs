@@ -96,7 +96,7 @@ fn a_failed_change_is_not_retried() {
 
 #[test]
 fn discovery_is_optional_and_sent_with_the_same_metadata_write() {
-    let (api, seen) = recording(r#"{"response":{"id":55,"owner_id":7}}"#);
+    let (api, seen) = recording(r#"{"response":{"id":5,"owner_id":7}}"#);
     let app = app(&api.base);
     for hidden in [None, Some(true), Some(false)] {
         app.create_playlist_with_discovery("Test", "Description", hidden).unwrap();
@@ -112,6 +112,13 @@ fn discovery_is_optional_and_sent_with_the_same_metadata_write() {
             _ => assert!(call.contains("no_discover=0"), "{call}"),
         }
     }
+}
+
+#[test]
+fn an_edit_receipt_for_another_playlist_is_unconfirmed() {
+    let (api, _) = recording(r#"{"response":{"id":55,"owner_id":7}}"#);
+    assert_eq!(app(&api.base).edit_playlist(&mine(5), "Renamed", "").unwrap_err(), Error::UnconfirmedWrite);
+    assert_eq!(api.call_count("audio.editPlaylist"), 1);
 }
 
 #[test]

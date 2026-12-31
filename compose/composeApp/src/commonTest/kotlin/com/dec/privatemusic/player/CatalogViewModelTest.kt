@@ -63,7 +63,8 @@ class CatalogViewModelTest {
         val viewModel = CatalogViewModel(api, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
         try {
             viewModel.start()
-            assertEquals("Library unavailable", viewModel.error.value)
+            assertEquals("Library unavailable", viewModel.libraryState.value.error)
+            assertNull(viewModel.error.value, "Background library reads must not replace player action feedback.")
             assertEquals(demoTracks, viewModel.recommendations.value)
             assertTrue(viewModel.mixes.value.isNotEmpty())
             assertTrue(viewModel.releases.value.isNotEmpty())

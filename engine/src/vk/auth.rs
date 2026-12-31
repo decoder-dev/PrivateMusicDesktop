@@ -9,13 +9,17 @@ use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, SET_COOKIE, USER_AGENT};
 use serde_json::Value;
 
-use super::client::{retry_delay, Session};
+use super::client::{read_api_body, retry_delay, Session};
+use crate::net::{self, RequestBudget};
 use super::model::int;
 use crate::{Error, Result};
 
 /// Идентификатор общедоступного веб-клиента VK, который использует сам веб-клиент vk.ru.
 const WEB_CLIENT_ID: &str = "6287487";
 const TOKEN_URL: &str = "https://login.vk.ru/?act=web_token";
+const AUTH_BODY_LIMIT: usize = 256 * 1024;
+const AUTH_BUDGET: Duration = Duration::from_secs(30);
+const MAX_AUTH_WAIT: Duration = Duration::from_secs(8);
 static EXCHANGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Только признаки и числовой код: строки ответа VK могут содержать токены и коды входа.
@@ -76,6 +80,9 @@ pub fn session_from_web_token(
     if cookie_header.trim().is_empty() || agent.is_empty() {
         return Err(Error::Unauthorized);
     }
+    if body_json.len() > AUTH_BODY_LIMIT {
+        return Err(Error::Format("web_token response exceeds size limit".into()));
+    }
     let body: Value = serde_json::from_str(body_json).map_err(|_| Error::Format("web_token body".into()))?;
     decode(&body, merge_cookies(cookie_header.trim(), set_cookies), agent, now_unix())
 }
@@ -93,7 +100,23 @@ pub(crate) fn exchange_at(url: &str, cookie_header: &str, web_user_agent: &str, 
         );
         return Err(Error::Unauthorized);
     }
+    // A custom endpoint is for loopback fixtures, not a way to send the
+    // browser's cookies to an arbitrary host. Redirects are disabled below.
+    let target = url::Url::parse(url).map_err(|_| Error::InvalidRequest)?;
+    let local = match target.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    if !target.username().is_empty() || target.password().is_some() || target.fragment().is_some()
+        || !(target.as_str() == TOKEN_URL || local && matches!(target.scheme(), "http" | "https"))
+    {
+        return Err(Error::InvalidRequest);
+    }
+    let budget = RequestBudget::new(AUTH_BUDGET);
     let http = Client::builder()
+        .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
@@ -107,7 +130,8 @@ pub(crate) fn exchange_at(url: &str, cookie_header: &str, web_user_agent: &str, 
         let request_started = std::time::Instant::now();
         log::info!("web_token id={exchange_id}: request attempt={attempt}/{ATTEMPTS}");
         let sent = http
-            .post(url)
+            .post(target.clone())
+            .timeout(budget.remaining().ok_or(Error::Timeout)?.min(Duration::from_secs(15)))
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded; charset=utf-8")
             .header(ACCEPT, "application/json")
             .header(ORIGIN, "https://vk.ru")
@@ -125,29 +149,36 @@ pub(crate) fn exchange_at(url: &str, cookie_header: &str, web_user_agent: &str, 
                     mapped.kind(),
                     request_started.elapsed().as_millis()
                 );
-                if !last && matches!(mapped, Error::Timeout | Error::Offline | Error::Transport(_)) {
-                    std::thread::sleep(Duration::from_secs_f64(retry_delay(attempt - 1, None, 1.0)));
+                if !last && net::is_connectivity(&mapped)
+                    && budget.wait(Duration::from_secs_f64(retry_delay(attempt - 1, None, 1.0)))? {
                     continue;
                 }
                 return Err(mapped);
             }
         };
         let status = response.status().as_u16();
-        log::info!(
-            "web_token id={exchange_id}: response status={status} elapsed_ms={} retry={}",
-            request_started.elapsed().as_millis(),
-            matches!(status, 429 | 500..=599) && !last
-        );
-        if matches!(status, 429 | 500..=599) && !last {
-            std::thread::sleep(Duration::from_secs_f64(retry_delay(attempt - 1, None, 1.0)));
-            continue;
+        let retryable = matches!(status, 408 | 429 | 500 | 502..=504);
+        log::info!("web_token id={exchange_id}: response status={status} elapsed_ms={}", request_started.elapsed().as_millis());
+        if retryable {
+            let announced = net::retry_after(response.headers());
+            let delay = announced.unwrap_or_else(|| Duration::from_secs_f64(retry_delay(attempt - 1, None, 1.0)))
+                .max(Duration::from_millis(200));
+            drop(response);
+            if !last && delay <= MAX_AUTH_WAIT && budget.wait(delay)? {
+                continue;
+            }
+            if announced.is_some() || status == 429 {
+                return Err(Error::RetryAfter { status, seconds: (delay.as_secs_f64().ceil() as u64).max(1) });
+            }
+            return Err(Error::Http(status));
         }
         if !(200..300).contains(&status) {
-            return Err(Error::Format(format!("web_token status {status}")));
+            return Err(if status == 401 { Error::Unauthorized } else { Error::Http(status) });
         }
         let set_cookies: Vec<String> =
             response.headers().get_all(SET_COOKIE).iter().filter_map(|v| v.to_str().ok().map(str::to_string)).collect();
-        let body: Value = response.json().map_err(|_| {
+        let bytes = read_api_body(response, AUTH_BODY_LIMIT as u64, budget.remaining().ok_or(Error::Timeout)?)?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
             log::warn!("web_token id={exchange_id}: invalid JSON response status={status}");
             Error::Format("web_token body".into())
         })?;
@@ -164,9 +195,24 @@ pub(crate) fn exchange_at(url: &str, cookie_header: &str, web_user_agent: &str, 
 }
 
 fn decode(body: &Value, cookies: String, web_user_agent: &str, now: i64) -> Result<Session> {
-    if body.get("type").and_then(Value::as_str) != Some("okay") {
-        // На странице не выполнен вход (или VK отказался): пользователю необходимо войти снова.
-        return Err(Error::Unauthorized);
+    match body.get("type").and_then(Value::as_str) {
+        Some("okay") => {}
+        Some("error") => {
+            // A typed VK response distinguishes an expired login from throttling,
+            // a challenge, etc. Never echo the body or treat a strange envelope
+            // as proof that the user's locally stored session has expired.
+            let code = ["/error/error_code", "/data/error_code", "/error_code"]
+                .iter().find_map(|path| body.pointer(path));
+            return match code {
+                Some(value) => Err(super::model::exact_int(value).filter(|n| *n > 0)
+                    .map(|code| Error::from_vk(code, None))
+                    .unwrap_or_else(|| Error::Format("web_token error code".into()))),
+                None if body.get("error_info").and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("not signed in")) => Err(Error::Unauthorized),
+                None => Err(Error::Format("web_token: unspecified refusal".into())),
+            };
+        }
+        _ => return Err(Error::Format("web_token response type".into())),
     }
     let data = body.get("data").ok_or_else(|| Error::Format("web_token data".into()))?;
     let token = data
@@ -180,7 +226,7 @@ fn decode(body: &Value, cookies: String, web_user_agent: &str, now: i64) -> Resu
         if raw > 1_000_000_000 {
             raw
         } else {
-            now + raw
+            now.saturating_add(raw)
         }
     });
     Ok(Session {
@@ -223,7 +269,7 @@ pub(crate) fn now_unix() -> i64 {
 impl Session {
     /// Обновите немного, прежде чем токен умрет.
     pub fn needs_refresh(&self, now: i64) -> bool {
-        self.expires_at.map(|at| at - now < 300).unwrap_or(false)
+        self.expires_at.map(|at| at.saturating_sub(now) < 300).unwrap_or(false)
     }
 }
 
@@ -246,9 +292,31 @@ mod tests {
 
     #[test]
     fn refusal_and_short_tokens_are_errors() {
-        assert_eq!(decode(&json!({"type": "error"}), String::new(), "ua", 0).unwrap_err(), Error::Unauthorized);
+        assert!(matches!(decode(&json!({"type": "error"}), String::new(), "ua", 0), Err(Error::Format(_))));
+        assert_eq!(decode(&json!({"type": "error", "error_info":"not signed in"}), String::new(), "ua", 0).unwrap_err(), Error::Unauthorized);
         let short = json!({"type": "okay", "data": {"access_token": "short"}});
         assert!(matches!(decode(&short, String::new(), "ua", 0), Err(Error::Format(_))));
+    }
+
+    #[test]
+    fn authentication_contract_distinguishes_rate_service_challenge_and_expiration() {
+        for (code, expected) in [(5, "unauthorized"), (6, "rate"), (9, "rate"), (10, "service"), (14, "vk"), (17, "vk")] {
+            let error = decode(&json!({"type":"error","error":{"error_code":code,"error_msg":"private-marker"}}),
+                String::new(), "ua", 0).unwrap_err();
+            assert_eq!(error.kind(), expected);
+            assert!(!error.to_string().contains("private-marker"));
+        }
+        let oversized = " ".repeat(AUTH_BODY_LIMIT + 1);
+        assert!(matches!(session_from_web_token(&oversized, "a=b", &[], "ua"), Err(Error::Format(_))));
+        for url in ["https://unrelated.invalid/?act=web_token", "http://login.vk.ru/?act=web_token",
+            "https://user:example@login.vk.ru/?act=web_token"] {
+            assert!(matches!(exchange_at(url, "a=b", "ua", 0), Err(Error::InvalidRequest)));
+        }
+        let now = i64::MAX - 1;
+        let s = decode(&json!({"type":"okay","data":{"access_token":"1234567890123456","expires":300}}),
+            String::new(), "ua", now).unwrap();
+        assert_eq!(s.expires_at, Some(i64::MAX));
+        assert!(!s.needs_refresh(i64::MIN));
     }
 
     #[test]
@@ -268,7 +336,7 @@ mod tests {
         assert_eq!(s.user_id, Some(5));
         assert_eq!(s.refresh_cookie, "remixsid=new");
         assert_eq!(s.web_user_agent, "ua");
-        assert_eq!(session_from_web_token(r#"{"type":"error"}"#, "a=b", &[], "ua").unwrap_err(), Error::Unauthorized);
+        assert!(matches!(session_from_web_token(r#"{"type":"error"}"#, "a=b", &[], "ua"), Err(Error::Format(_))));
         assert!(matches!(session_from_web_token("not json", "a=b", &[], "ua"), Err(Error::Format(_))));
         assert_eq!(session_from_web_token(body, " ", &[], "ua").unwrap_err(), Error::Unauthorized);
     }
