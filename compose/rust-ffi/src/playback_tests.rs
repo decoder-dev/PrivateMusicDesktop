@@ -31,6 +31,39 @@ fn send(engine: &mut Engine, input: Value) -> Value {
     serde_json::from_str(&command(engine, &input.to_string())).unwrap()
 }
 
+#[test]
+fn named_sound_presets_persist_and_apply_only_sound_settings() {
+    let dir = DataDir::new();
+    let mut engine = new_engine_with_data_dir(Some(dir.0.clone()));
+    let gains = [2.0f32; 10];
+    assert_eq!(send(&mut engine, json!({"command":"set_equalizer","gains":gains})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"set_normalization","on":true})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"set_audio_processing","settings":{"preamp":-2.0,"compression":true,"spatial":false,"spatialIntensity":0.4}})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"save_sound_preset","name":"Наушники"})), Value::Null);
+    let saved = send(&mut engine, json!({"command":"sound_presets"}));
+    let id = saved[0]["id"].as_u64().unwrap();
+    assert_eq!(send(&mut engine, json!({"command":"set_equalizer","gains":null})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"set_normalization","on":false})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"set_playback_preferences","high_quality":false})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"apply_sound_preset","id":id})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"equalizer"})), json!(gains));
+    let audio = send(&mut engine, json!({"command":"audio_preferences"}));
+    assert_eq!(audio["normalization"], true);
+    assert_eq!(audio["high_quality"], false);
+    assert_eq!(audio["processing"]["preamp"], -2.0);
+    assert_eq!(send(&mut engine, json!({"command":"rename_sound_preset","id":id,"name":"Вечер"})), Value::Null);
+    let exported = send(&mut engine, json!({"command":"export_sound_preset","id":id})).as_str().unwrap().to_owned();
+    assert!(!exported.contains("output_device") && !exported.contains("high_quality"));
+    assert_eq!(send(&mut engine, json!({"command":"delete_sound_preset","id":id})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"import_sound_preset","document":exported})), Value::Null);
+    drop(engine);
+    let mut engine = new_engine_with_data_dir(Some(dir.0.clone()));
+    let restored = send(&mut engine, json!({"command":"sound_presets"}));
+    assert_eq!(restored[0]["name"], "Вечер");
+    assert!(restored[0]["id"].as_u64().unwrap() > id);
+    assert!(send(&mut engine, json!({"command":"apply_sound_preset","id":id}))["error"].is_string());
+}
+
 fn sample_queue() -> QueueCheckpoint {
     let tracks = (1..=3)
         .map(|id| serde_json::from_value(json!({

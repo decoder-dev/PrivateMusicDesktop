@@ -8,7 +8,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -78,10 +83,11 @@ fun PrivateMusicApp(
     // identity, owns the catalog and any in-flight results.
     val catalog = remember(catalogApi, session.generation, session.signed_in) { CatalogViewModel(catalogApi) }
     var libraryPath by remember(catalog) { mutableStateOf<List<LibrarySelection>>(emptyList()) }
-    val (libraryState, recommendationsState) = key(catalog) {
+    val (libraryState, recommendationsState, downloadsState) = key(catalog) {
         val library by catalog.libraryState.collectAsState()
         val recommendations by catalog.recommendationsState.collectAsState()
-        library to recommendations
+        val downloads by catalog.downloadsState.collectAsState()
+        Triple(library, recommendations, downloads)
     }
     val library = libraryState.items
     val recommendations = recommendationsState.value
@@ -185,10 +191,13 @@ fun PrivateMusicApp(
                                     playerError = playerError,
                                     libraryState = libraryState,
                                     recommendationsState = recommendationsState,
+                                    downloadsState = downloadsState,
                                     onLoadMore = catalog::loadMoreLibrary,
+                                    onLoadAll = catalog::loadAllLibrary,
                                     onRefreshLibrary = catalog::refreshLibrary,
                                     onRefreshRecommendations = catalog::refreshRecommendations,
-                                    onPlay = { viewModel.play(tracks, it) },
+                                    onRefreshDownloads = catalog::refreshDownloads,
+                                    onPlay = viewModel::play,
                                     onDownload = catalog::download,
                                     onPlayNext = viewModel::playNext,
                                     onPlayLast = viewModel::playLast,
@@ -318,6 +327,7 @@ private fun MobileNavigation(screen: Screen, navigate: (Screen) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HomeScreen(
     state: PlayerState,
@@ -327,10 +337,13 @@ private fun HomeScreen(
     playerError: String?,
     libraryState: CatalogPageState<Track>,
     recommendationsState: CatalogLoadState<List<Track>>,
+    downloadsState: CatalogLoadState<List<OfflineTrack>>,
     onLoadMore: () -> Unit,
+    onLoadAll: () -> Unit,
     onRefreshLibrary: () -> Unit,
     onRefreshRecommendations: () -> Unit,
-    onPlay: (Int) -> Unit,
+    onRefreshDownloads: () -> Unit,
+    onPlay: (List<Track>, Int) -> Unit,
     onDownload: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
     onPlayLast: (Track) -> Unit,
@@ -339,6 +352,17 @@ private fun HomeScreen(
     onOpenProfile: () -> Unit,
     onOpenLibrary: () -> Unit,
 ) {
+    val libraryMode = signedIn && (libraryShown || libraryState.initialized && !libraryState.complete)
+    var query by remember { mutableStateOf("") }
+    var sort by remember { mutableStateOf(CollectionTrackSort.Original) }
+    var offlineOnly by remember { mutableStateOf(false) }
+    var sortMenu by remember { mutableStateOf(false) }
+    val downloadedKeys = remember(downloadsState.value) { downloadsState.value.mapTo(hashSetOf()) { it.track.key } }
+    val visible = remember(libraryMode, libraryState.items, tracks, query, sort, offlineOnly, downloadedKeys) {
+        if (libraryMode) visibleLibraryTracks(libraryState.items, query, sort, if (offlineOnly) downloadedKeys else null)
+        else tracks
+    }
+    val filtering = libraryMode && (query.isNotBlank() || offlineOnly)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val roomy = maxWidth >= 620.dp
         val gutter = if (roomy) 34.dp else 20.dp
@@ -375,28 +399,61 @@ private fun HomeScreen(
                 TextButton(if (libraryState.initialized && libraryState.nextOffset != null) onLoadMore else onRefreshLibrary) { Text("Повторить загрузку медиатеки") }
             }
             if (signedIn && libraryState.loading) item { Text("Загружаем медиатеку…", color = TextMuted) }
-            if (signedIn && !libraryShown && recommendationsState.error != null) item {
+            if (signedIn && !libraryMode && recommendationsState.error != null) item {
                 ErrorNotice(recommendationsState.error)
                 TextButton(onRefreshRecommendations) { Text("Повторить загрузку рекомендаций") }
             }
-            if (signedIn && !libraryShown && recommendationsState.loading) item {
+            if (signedIn && !libraryMode && recommendationsState.loading) item {
                 Text("Загружаем рекомендации…", color = TextMuted)
             }
-            if (tracks.isNotEmpty()) {
+            if (libraryMode) item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Моя музыка", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(query, { query = it }, label = { Text("Поиск в медиатеке") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box {
+                            OutlinedButton(onClick = { sortMenu = true }) { Text(sort.label) }
+                            DropdownMenu(sortMenu, { sortMenu = false }) {
+                                CollectionTrackSort.entries.forEach { option -> DropdownMenuItem(text = { Text(option.label) }, onClick = { sort = option; sortMenu = false }) }
+                            }
+                        }
+                        FilterChip(selected = offlineOnly, onClick = {
+                            offlineOnly = !offlineOnly
+                            if (offlineOnly && (!downloadsState.initialized || downloadsState.error != null)) onRefreshDownloads()
+                        }, label = { Text("Офлайн") })
+                    }
+                    if (offlineOnly && downloadsState.loading) Text("Проверяем локальные копии…", color = TextMuted)
+                    if (offlineOnly && downloadsState.error != null) {
+                        ErrorNotice(downloadsState.error)
+                        TextButton(onRefreshDownloads, enabled = !downloadsState.loading) { Text("Перепроверить загрузки") }
+                    }
+                    if (libraryState.nextOffset != null) {
+                        Text("${libraryState.items.size} из ${libraryState.total.coerceAtLeast(libraryState.items.size)} загружено. Поиск и сортировка пока по загруженной части.", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                        TextButton(onLoadAll, enabled = !libraryState.loading) { Text("Проверить оставшиеся страницы") }
+                    }
+                    if (filtering) Text("Найдено: ${visible.size}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (visible.isNotEmpty()) {
+                if (!libraryMode) {
                 item {
                     Text(
-                        if (libraryShown) "Моя музыка" else "Рекомендации",
+                        "Рекомендации",
                         Modifier.padding(top = 14.dp, bottom = 4.dp),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                itemsIndexed(tracks) { index, track ->
-                    TrackRow(track, state.track?.key == track.key, { onPlay(index) }) {
+                }
+                itemsIndexed(visible, key = { _, track -> track.key }) { index, track ->
+                    TrackRow(track, state.track?.key == track.key, { onPlay(visible, index) }) {
                         TrackActions(track, onPlayNext, onPlayLast, "Скачать трек", { onDownload(track) })
                     }
                 }
-            } else if (signedIn && libraryState.complete && recommendationsState.initialized && recommendationsState.error == null && !recommendationsState.loading) {
+            } else if (libraryMode && filtering && libraryState.complete && (!offlineOnly || downloadsState.initialized && downloadsState.error == null && !downloadsState.loading)) {
+                item { EmptyState(MusicIcon.Note, "Нет подходящих треков", "Измените запрос или выключите фильтр офлайн.") }
+            } else if (signedIn && !libraryMode && libraryState.complete && recommendationsState.initialized && recommendationsState.error == null && !recommendationsState.loading) {
                 item { EmptyState(MusicIcon.Note, "Пока нет треков", "Открой поиск или выбери микс, чтобы начать слушать.") }
             }
             if (signedIn && libraryState.initialized && libraryState.nextOffset != null) item {

@@ -19,6 +19,8 @@ class DemoPlayerApi : PlayerApi {
     private val history = mutableListOf<PreviousQueue>()
     private var audio = AudioPreferences()
     private var equalizerGains: List<Float>? = null
+    private val soundProfiles = mutableListOf<SoundPreset>()
+    private var nextSoundId = 1L
     private var timer = SleepTimer()
     private var deadline: TimeSource.Monotonic.ValueTimeMark? = null
     private var playing = false
@@ -176,6 +178,41 @@ class DemoPlayerApi : PlayerApi {
     override fun setVisualizer(on: Boolean) = Unit
 
     override fun audioPreferences() = audio
+    override fun soundPresets() = soundProfiles.toList()
+    private fun named(name: String, except: Long? = null): String {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || trimmed.length > 48 || trimmed.any { it.isISOControl() }) throw PlayerException("Некорректное название пресета.")
+        if (soundProfiles.any { it.id != except && it.name.equals(trimmed, ignoreCase = true) }) throw PlayerException("Пресет с таким названием уже существует.")
+        return trimmed
+    }
+    private fun addProfile(name: String, settings: SoundPresetSettings) {
+        if (soundProfiles.size >= 50 || !settings.valid()) throw PlayerException("Некорректный пресет или достигнут лимит.")
+        val checked = named(name)
+        soundProfiles += SoundPreset(nextSoundId++, checked, settings.copy(equalizer = settings.equalizer?.toList()))
+    }
+    private fun profile(id: Long): SoundPreset = soundProfiles.firstOrNull { it.id == id } ?: throw PlayerException("Пресет больше не существует.")
+    override fun saveSoundPreset(name: String) = addProfile(name, SoundPresetSettings(audio.normalization, audio.processing, equalizerGains))
+    override fun applySoundPreset(id: Long) {
+        val settings = profile(id).settings
+        audio = audio.copy(normalization = settings.normalization, processing = settings.processing)
+        equalizerGains = settings.equalizer?.toList()
+    }
+    override fun renameSoundPreset(id: Long, name: String) {
+        val entry = profile(id)
+        soundProfiles[soundProfiles.indexOf(entry)] = entry.copy(name = named(name, id))
+    }
+    override fun deleteSoundPreset(id: Long) { soundProfiles.remove(profile(id)) }
+    override fun exportSoundPreset(id: Long): String {
+        val entry = profile(id)
+        return Json.encodeToString(PortableSoundPreset.serializer(), PortableSoundPreset("private-music-sound-preset", 1, entry.name, entry.settings))
+    }
+    override fun importSoundPreset(document: String) {
+        if (document.encodeToByteArray().size > 16 * 1024) throw PlayerException("Документ пресета слишком большой.")
+        val entry = try { Json.decodeFromString(PortableSoundPreset.serializer(), document) }
+            catch (_: IllegalArgumentException) { throw PlayerException("Некорректный JSON пресета.") }
+        if (entry.format != "private-music-sound-preset" || entry.version != 1) throw PlayerException("Неподдерживаемый формат пресета.")
+        addProfile(entry.name, entry.settings)
+    }
     override fun setTransitions(prefetch: Boolean, gapless: Boolean, crossfadeSeconds: Double) {
         audio = audio.copy(prefetch = prefetch, gapless = gapless, crossfade_seconds = crossfadeSeconds)
     }

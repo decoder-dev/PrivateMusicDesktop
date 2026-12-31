@@ -1,6 +1,7 @@
 target/
 node_modules/
 *.log
+__pycache__/
 /compose/.gradle/
 /compose/.kotlin/
 /compose/**/build/

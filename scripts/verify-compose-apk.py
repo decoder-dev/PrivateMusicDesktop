@@ -35,7 +35,12 @@ def check_manifest(badging, tree, version, publish):
     if publish and (int(package[2]) <= BASELINE_VERSION_CODE or re.search(r"^application-debuggable(?:\s|$)", badging, re.M)):
         raise ValueError("release must be non-debuggable and upgradable from v1.0.1")
     permissions = set(re.findall(r"^uses-permission: name='([^']+)'", badging, re.M))
-    for permission in ["INTERNET", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "POST_NOTIFICATIONS"]:
+    # PlaybackService uses Notification.MediaStyle bound to its MediaSession;
+    # Android 13+ exempts these notifications from POST_NOTIFICATIONS, and a
+    # foreground service itself does not need the runtime notification grant.
+    # https://developer.android.com/develop/ui/compose/notifications/notification-permission#exemptions
+    # Keep verifying the real foreground media service and both FGS permissions.
+    for permission in ["INTERNET", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK"]:
         if "android.permission." + permission not in permissions:
             raise ValueError("missing permission: " + permission)
     # Restrict the type to PlaybackService itself, not a match in another service or a resource ID.

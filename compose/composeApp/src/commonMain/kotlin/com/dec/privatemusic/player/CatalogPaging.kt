@@ -71,3 +71,8 @@ internal fun TrackPage.catalogPage() = CatalogPage(items, total, next_offset)
 /** A single playback operation in visible order; hidden and obsolete selections never leak in. */
 internal fun selectedCollectionTracks(visible: List<Track>, selected: Set<String>) =
     visible.filter { it.key in selected }.distinctBy(Track::key)
+
+/** Local availability is an explicit filter over the loaded VK library, not
+ * a replacement from unrelated recommendations. Null means no offline filter. */
+internal fun visibleLibraryTracks(tracks: List<Track>, query: String, sort: CollectionTrackSort, downloadedKeys: Set<String>?): List<Track> =
+    visibleCollectionTracks(if (downloadedKeys == null) tracks else tracks.filter { it.key in downloadedKeys }, query, sort)

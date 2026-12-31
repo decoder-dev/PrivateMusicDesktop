@@ -12,6 +12,14 @@ class CatalogPagingTest {
     private val c = Track(1, 9, "Берег", "Другой", duration = 120)
     private fun vm(api: CatalogApi) = CatalogViewModel(api, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
 
+    @Test fun wholeLibraryFilterUsesOnlyLoadedAndAvailableIdentitiesInVisibleOrder() {
+        val source = listOf(a, b, c)
+        assertEquals(listOf(b, a), visibleLibraryTracks(source, "море", CollectionTrackSort.Duration, setOf(a.key, b.key)))
+        assertEquals(listOf(c), visibleLibraryTracks(source, "", CollectionTrackSort.Original, setOf(c.key, "missing_9")))
+        assertTrue(visibleLibraryTracks(source, "Море", CollectionTrackSort.Title, setOf(c.key)).isEmpty())
+        assertEquals(source, visibleLibraryTracks(source, "", CollectionTrackSort.Original, null))
+    }
+
     @Test fun filteredPagesAdvanceByRawServerOffsetNotKeptTrackCount() {
         val calls = mutableListOf<Int>()
         val api = object : CatalogApi by DemoCatalogApi() {

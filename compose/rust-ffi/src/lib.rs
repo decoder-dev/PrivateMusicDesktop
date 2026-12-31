@@ -2,6 +2,7 @@
 mod android_store;
 mod bridge;
 mod playback_storage;
+mod sound_presets;
 #[cfg(test)]
 mod playback_tests;
 
@@ -118,6 +119,13 @@ enum Command {
     SetSleepTimer { seconds: Option<u64>, end_of_track: bool },
     SetVisualizer { on: bool },
     AudioPreferences,
+    SoundPresets,
+    SaveSoundPreset { name: String },
+    ApplySoundPreset { id: u64 },
+    RenameSoundPreset { id: u64, name: String },
+    DeleteSoundPreset { id: u64 },
+    ExportSoundPreset { id: u64 },
+    ImportSoundPreset { document: String },
     SetTransitions { prefetch: bool, gapless: bool, crossfade_seconds: f64 },
     SetNormalization { on: bool },
     SetPlaybackPreferences { high_quality: Option<bool>, advance_on_error: Option<bool> },
@@ -566,6 +574,40 @@ fn dispatch(engine: &mut Engine, command: Command, epoch: u64) -> Result<Value, 
         }
         Command::SetVisualizer { on } => controller.set_visualizer(on),
         Command::AudioPreferences => return Ok(json!(engine.audio)),
+        Command::SoundPresets => return Ok(json!(sound_presets::PresetStore::load(&engine.data_dir.join("sound-presets.json"))?.items)),
+        Command::SaveSoundPreset { name } => {
+            let path = engine.data_dir.join("sound-presets.json");
+            let mut store = sound_presets::PresetStore::load(&path)?;
+            store.add(&name, sound_presets::SoundSettings::from_audio(&engine.audio))?;
+            store.persist(&path)?;
+        }
+        Command::ApplySoundPreset { id } => {
+            let store = sound_presets::PresetStore::load(&engine.data_dir.join("sound-presets.json"))?;
+            let next = store.find(id)?.settings.apply(&engine.audio);
+            engine.update_audio(next)?;
+        }
+        Command::RenameSoundPreset { id, name } => {
+            let path = engine.data_dir.join("sound-presets.json");
+            let mut store = sound_presets::PresetStore::load(&path)?;
+            store.rename(id, &name)?;
+            store.persist(&path)?;
+        }
+        Command::DeleteSoundPreset { id } => {
+            let path = engine.data_dir.join("sound-presets.json");
+            let mut store = sound_presets::PresetStore::load(&path)?;
+            store.delete(id)?;
+            store.persist(&path)?;
+        }
+        Command::ExportSoundPreset { id } => {
+            let store = sound_presets::PresetStore::load(&engine.data_dir.join("sound-presets.json"))?;
+            return Ok(json!(store.export(id)?));
+        }
+        Command::ImportSoundPreset { document } => {
+            let path = engine.data_dir.join("sound-presets.json");
+            let mut store = sound_presets::PresetStore::load(&path)?;
+            store.import(&document)?;
+            store.persist(&path)?;
+        }
         Command::SetTransitions { prefetch, gapless, crossfade_seconds } => {
             if !(0.0..=10.0).contains(&crossfade_seconds) {
                 return Err(CommandError::invalid("Допустимая длительность перехода: от 0 до 10 секунд."));

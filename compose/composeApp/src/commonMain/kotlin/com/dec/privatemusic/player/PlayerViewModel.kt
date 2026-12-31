@@ -34,6 +34,8 @@ class PlayerViewModel(
     private val mutableAudio = MutableStateFlow(AudioPreferences())
     private val mutableOutputs = MutableStateFlow<List<String>>(emptyList())
     private val mutableEqualizer = MutableStateFlow<List<Float>?>(null)
+    private val mutablePresets = MutableStateFlow(SoundPresetPage())
+    private val mutablePresetBusy = MutableStateFlow(false)
     private val mutableTimer = MutableStateFlow(SleepTimer())
     private val mutableSpectrum = MutableStateFlow<List<Float>>(emptyList())
     private val mutableError = MutableStateFlow<String?>(null)
@@ -51,6 +53,8 @@ class PlayerViewModel(
     val audioPreferences = mutableAudio.asStateFlow()
     val outputDevices = mutableOutputs.asStateFlow()
     val equalizer = mutableEqualizer.asStateFlow()
+    internal val soundPresetPage = mutablePresets.asStateFlow()
+    val soundPresetBusy = mutablePresetBusy.asStateFlow()
     val sleepTimer = mutableTimer.asStateFlow()
     val spectrum = mutableSpectrum.asStateFlow()
     val error: StateFlow<String?> = mutableError.asStateFlow()
@@ -213,6 +217,43 @@ class PlayerViewModel(
     fun refreshQueue() = invalidate(STATE or QUEUE)
     fun setOutputDevice(name: String?) = run(AUDIO or OUTPUTS) { api.setOutputDevice(name) }
     fun setEqualizer(gains: List<Float>?) = run(EQ) { api.setEqualizer(gains?.toList()) }
+    fun refreshSoundPresets() = presetAction { }
+    fun saveSoundPreset(name: String, onSaved: () -> Unit = {}) = presetAction(onSuccess = onSaved) { api.saveSoundPreset(name) }
+    fun applySoundPreset(id: Long) = presetAction(refreshList = false, refreshAudio = true) { api.applySoundPreset(id) }
+    fun renameSoundPreset(id: Long, name: String, onSaved: () -> Unit = {}) = presetAction(onSuccess = onSaved) { api.renameSoundPreset(id, name) }
+    fun deleteSoundPreset(id: Long, onDeleted: () -> Unit = {}) = presetAction(onSuccess = onDeleted) { api.deleteSoundPreset(id) }
+    fun importSoundPreset(document: String, onImported: () -> Unit = {}) = presetAction(onSuccess = onImported) { api.importSoundPreset(document) }
+    fun exportSoundPreset(id: Long, deliver: (String) -> Unit) = presetAction(refreshList = false) { deliver(api.exportSoundPreset(id)) }
+
+    /** Shares the command FIFO with equalizer commits, so a saved profile is
+     * the authoritative settings after its preceding slider/toggle actions. */
+    private fun presetAction(refreshList: Boolean = true, refreshAudio: Boolean = false, onSuccess: () -> Unit = {}, action: () -> Unit) {
+        if (!mutablePresetBusy.compareAndSet(false, true)) return
+        val revision = sessionRevision.value
+        if (!submit {
+            try {
+                if (revision == sessionRevision.value && lifetime.isActive) {
+                    mutablePresets.update { it.copy(error = null) }
+                    action()
+                    if (revision == sessionRevision.value && lifetime.isActive && refreshList) {
+                        val fresh = api.soundPresets()
+                        if (revision == sessionRevision.value && lifetime.isActive) mutablePresets.value = SoundPresetPage(fresh, loaded = true)
+                    }
+                    if (refreshAudio) refresh(AUDIO or EQ, revision)
+                    if (revision == sessionRevision.value && lifetime.isActive) onSuccess()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (revision == sessionRevision.value) mutablePresets.update { it.copy(error = failure.message ?: "Не удалось выполнить действие с пресетом.") }
+            } finally {
+                mutablePresetBusy.value = false
+            }
+        }) {
+            mutablePresetBusy.value = false
+            mutablePresets.update { it.copy(error = BUSY) }
+        }
+    }
     fun refreshSleepTimer() = invalidate(TIMER)
     fun setSleepTimer(seconds: Long?, endOfTrack: Boolean = false) = run(TIMER) { api.setSleepTimer(seconds, endOfTrack) }
     fun extendSleepTimer() = run(TIMER) {

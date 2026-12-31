@@ -289,6 +289,13 @@ class RustPlayerApi(
         put("on", on)
     })
     override fun audioPreferences(): AudioPreferences = decode(buildJsonObject { put("command", "audio_preferences") })
+    override fun soundPresets(): List<SoundPreset> = decode(buildJsonObject { put("command", "sound_presets") })
+    override fun saveSoundPreset(name: String) = unitCommand(buildJsonObject { put("command", "save_sound_preset"); put("name", name) })
+    override fun applySoundPreset(id: Long) = unitCommand(buildJsonObject { put("command", "apply_sound_preset"); put("id", id) })
+    override fun renameSoundPreset(id: Long, name: String) = unitCommand(buildJsonObject { put("command", "rename_sound_preset"); put("id", id); put("name", name) })
+    override fun deleteSoundPreset(id: Long) = unitCommand(buildJsonObject { put("command", "delete_sound_preset"); put("id", id) })
+    override fun exportSoundPreset(id: Long): String = decode(buildJsonObject { put("command", "export_sound_preset"); put("id", id) })
+    override fun importSoundPreset(document: String) = unitCommand(buildJsonObject { put("command", "import_sound_preset"); put("document", document) })
     override fun setTransitions(prefetch: Boolean, gapless: Boolean, crossfadeSeconds: Double) = unitCommand(buildJsonObject {
         put("command", "set_transitions")
         put("prefetch", prefetch)
