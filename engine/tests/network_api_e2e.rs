@@ -50,6 +50,18 @@ fn long_retry_after_is_shared_by_client_clones_without_early_requests() {
 }
 
 #[test]
+fn nested_rate_limit_defers_other_calls_without_replaying_partial_execute() {
+    let api = FakeApi::start_with_headers(|_, _, _| (200,
+        r#"{"response":{"audios":[]},"execute_errors":[{"error_code":6}]}"#.into(),
+        vec![("Retry-After", "120".into())]));
+    let client = VkClient::with_base(&api.base).unwrap();
+    assert!(matches!(client.call(&session("fixture"), "execute.getPlaylist", &[]), Err(Error::Vk {code:6,..})));
+    assert!(matches!(client.clone().profile(&session("fixture")), Err(Error::RetryAfter {status:429,..})));
+    assert_eq!(api.call_count("execute.getPlaylist"), 1);
+    assert_eq!(api.call_count("users.get"), 0);
+}
+
+#[test]
 fn retry_after_http_date_preserves_service_error_and_defers_other_calls() {
     let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(60));
     let api = FakeApi::start_with_headers(move |_, _, _| (503, "{}".into(), vec![("Retry-After",date.clone())]));

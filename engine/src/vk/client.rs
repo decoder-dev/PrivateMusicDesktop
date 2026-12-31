@@ -327,6 +327,21 @@ impl VkClient {
             // list in that case is not evidence that the playlist is empty.
             if let Some(errors) = parsed.as_ref().and_then(|v| v.get("execute_errors")).filter(|v| !v.is_null()) {
                 let errors = errors.as_array().ok_or_else(|| finish(Error::Format(format!("{method}: invalid execute errors"))))?;
+                // A rate limit in a nested operation also applies to following
+                // calls. Do not retry a partially successful execute response.
+                let codes = errors.iter().filter_map(|error| error.get("error_code").and_then(model::exact_int));
+                let mut status = None;
+                for code in codes {
+                    match code {
+                        6 | 9 => { status = Some(429); break; }
+                        10 if announced.is_some() => status = Some(503),
+                        _ => {}
+                    }
+                }
+                if let Some(status) = status {
+                    let delay = announced.unwrap_or_else(|| retry_delay(attempt - 1, None, net::jitter_unit() * 0.3 + 0.85)).max(0.2);
+                    self.defer_requests(delay, status);
+                }
                 let mut mapped = errors.iter().map(|error| {
                     match error.get("error_code").and_then(model::exact_int).filter(|c| *c > 0) {
                         // A missing method inside the procedure does not

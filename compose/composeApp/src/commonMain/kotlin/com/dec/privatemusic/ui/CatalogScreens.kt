@@ -107,7 +107,6 @@ fun ProfileScreen(
 private fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Unit) {
     var token by remember { mutableStateOf("") }
     var cookie by remember { mutableStateOf("") }
-    var userId by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -125,7 +124,7 @@ private fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Un
                     cookie, { cookie = it }, label = { Text("Cookie сессии") },
                     singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation(),
                 )
-                OutlinedTextField(userId, { userId = it }, label = { Text("ID пользователя (необязательно)") }, singleLine = true, enabled = !busy)
+                Text("Профиль определяется по ответу VK, а не по введённому ID.", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                 if (error) ErrorNotice("Подключить сессию не удалось.")
             }
         },
@@ -135,7 +134,7 @@ private fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Un
                 onClick = {
                     val session = Session(
                         access_token = token.trim(),
-                        user_id = userId.trim().toLongOrNull(),
+                        user_id = null,
                         api_user_agent = "KateMobileAndroid/56 lite-460 (Android 4.4.2; SDK 19; x86; unknown Android SDK built for x86; ru)",
                         refresh_cookie = cookie.trim(),
                         web_user_agent = "Mozilla/5.0",

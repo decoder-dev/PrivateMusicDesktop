@@ -25,6 +25,8 @@ private val sharedPlayer by lazy {
 }
 
 actual fun platformPlayerApi(): PlayerApi = sharedPlayer
+fun platformPausePlayback() = sharedApi.pausePlayback()
+fun platformResumePlayback() = sharedApi.resumePlayback()
 actual fun platformSignIn(session: Session) = sharedApi.signIn(session)
 actual fun platformSignOut() = sharedApi.signOut()
 actual fun platformSessionState(): SessionState = sharedApi.sessionState()

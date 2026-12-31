@@ -394,7 +394,9 @@ fn mismatched_profile_does_not_become_current_account() {
     app.sign_in(session("account-old-123456789"));
     assert!(matches!(app.profile(), Err(Error::Format(_))));
     assert!(app.session_state().profile.is_none());
-    assert_eq!(store.load().unwrap().unwrap().user_id, Some(7));
+    assert!(!app.session_state().signed_in);
+    assert!(app.history().is_empty());
+    assert!(store.load().unwrap().is_none());
 }
 
 #[test]

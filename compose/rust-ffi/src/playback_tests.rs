@@ -290,3 +290,181 @@ fn editing_imported_labels_is_local_persistent_and_never_rewrites_the_audio() {
     assert!(!cache.exists());
     assert_eq!(fs::read(&source).unwrap(), bytes.as_slice());
 }
+
+#[test]
+fn injected_session_slot_restores_replaces_and_clears_the_account() {
+    use pm_engine::store::{BackendStore, BlobBackend};
+
+    #[derive(Default)]
+    struct Slot { blob: Option<String>, fail_write: bool }
+    struct Backend(Arc<Mutex<Slot>>);
+    impl BlobBackend for Backend {
+        fn read(&self) -> pm_engine::Result<Option<String>> {
+            Ok(self.0.lock().unwrap().blob.clone())
+        }
+        fn write(&self, text: &str) -> pm_engine::Result<()> {
+            let mut slot = self.0.lock().unwrap();
+            if slot.fail_write {
+                return Err(pm_engine::Error::Transport("fixture store unavailable".into()));
+            }
+            slot.blob = Some(text.into());
+            Ok(())
+        }
+        fn remove(&self) -> pm_engine::Result<()> {
+            self.0.lock().unwrap().blob = None;
+            Ok(())
+        }
+    }
+
+    let dir = DataDir::new();
+    let slot = Arc::new(Mutex::new(Slot::default()));
+    let reopen = || build_engine_with_store(dir.0.clone(),
+        VkClient::with_base("http://127.0.0.1:9").unwrap(),
+        Box::new(BackendStore::new(Backend(slot.clone()))));
+    let login = |id| json!({"command":"sign_in","session":{
+        "access_token":format!("synthetic-fixture-{id}"),"user_id":id,"api_user_agent":"fixture",
+        "web_user_agent":"fixture","refresh_cookie":""
+    }});
+
+    let mut engine = reopen();
+    assert_eq!(send(&mut engine, login(31)), Value::Null);
+    assert!(engine.app.session_state().persistent);
+    drop(engine);
+    let mut engine = reopen();
+    assert_eq!(engine.queue_scope().as_deref(), Some("vk-31"));
+    slot.lock().unwrap().fail_write = true;
+    assert_eq!(send(&mut engine, login(42)), Value::Null);
+    assert_eq!(engine.queue_scope().as_deref(), Some("vk-42"));
+    assert!(!engine.app.session_state().persistent);
+    drop(engine);
+    let mut engine = reopen();
+    assert_eq!(engine.queue_scope().as_deref(), Some("offline"));
+    slot.lock().unwrap().fail_write = false;
+    assert_eq!(send(&mut engine, login(42)), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"sign_out"})), Value::Null);
+    drop(engine);
+    assert!(!reopen().app.session_state().signed_in);
+}
+
+#[test]
+fn explicit_transport_commands_stay_idempotent_during_local_playback() {
+    use pm_engine::audio::SimulatedSink;
+    use pm_engine::controller::Status;
+    use std::time::{Duration, Instant};
+
+    let dir = DataDir::new();
+    let app = App::new(
+        VkClient::with_base("http://127.0.0.1:9").unwrap(),
+        || Ok(Box::new(SimulatedSink::new(8_000, 1, 1.0)) as Box<dyn Sink>),
+        Box::<MemoryStore>::default(),
+        |_| {},
+        AppOptions { offline_dir: Some(dir.0.join("downloads")), watch_network: false, ..AppOptions::default() },
+    );
+    let mut engine = Engine {
+        app: Arc::new(app), events: Default::default(), output_device: Default::default(),
+        audio: Default::default(), data_dir: dir.0.clone(),
+    };
+    // A silent, locally generated PCM fixture. No network, device, codec program or music needed.
+    let bytes = 8_000u32 * 2 * 12;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend_from_slice(&8_000u32.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(b"\x02\0\x10\0data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    wav.resize(44 + bytes as usize, 0);
+    let path = dir.0.join("silence.wav");
+    fs::write(&path, wav).unwrap();
+    let track = engine.app.import_local_audio(&path, "silence.wav").unwrap().track;
+    let status = |engine: &Engine, expected| {
+        let until = Instant::now() + Duration::from_secs(8);
+        while engine.app.controller().state().status != expected {
+            assert!(Instant::now() < until, "transport did not enter {expected:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let id = track.id();
+    assert_eq!(send(&mut engine, json!({"command":"play_tracks","tracks":[track],"index":0})), Value::Null);
+    status(&engine, Status::Playing);
+    for expected in [Status::Paused, Status::Playing] {
+        let action = if expected == Status::Paused { "pause" } else { "resume" };
+        for _ in 0..2 {
+            assert_eq!(send(&mut engine, json!({"command":action})), Value::Null);
+            status(&engine, expected);
+            std::thread::sleep(Duration::from_millis(80));
+            let state = engine.app.controller().state();
+            assert_eq!(state.status, expected);
+            assert_eq!(state.track.unwrap().id(), id);
+        }
+    }
+}
+
+#[test]
+fn implicit_expiry_between_personal_lyrics_read_and_commit_keeps_both_scopes_unchanged() {
+    let dir = DataDir::new();
+    let mut engine = new_engine_with_data_dir(Some(dir.0.clone()));
+    let track = sample_queue().tracks.remove(0);
+    let set = |offset| json!({"command":"set_lyrics_offset","track":track,"offset":offset});
+    assert_eq!(send(&mut engine, set(2))["offset"], 2.0);
+    engine.app.sign_in(Session {
+        user_id: Some(31), access_token: "fixture".into(), expires_at: None,
+        api_user_agent: "fixture".into(), refresh_cookie: String::new(), web_user_agent: "fixture".into(),
+    });
+    let epoch = engine.app.session_generation();
+    assert_eq!(send(&mut engine, set(5))["offset"], 5.0);
+    let before_user = fs::read(engine.lyrics_path("vk-31", &track)).unwrap();
+    let before_guest = fs::read(engine.lyrics_path("offline", &track)).unwrap();
+    // Deterministically model a native expiration (not a serialized FFI sign_out command).
+    let error = engine.edit_personal_lyrics(epoch, &track, false, |entry| {
+        assert_eq!(entry.offset, 5.0);
+        engine.app.sign_out();
+        entry.offset = 9.0;
+        Ok(())
+    }).unwrap_err();
+    assert_eq!(error.kind, "cancelled");
+    assert_eq!(fs::read(engine.lyrics_path("vk-31", &track)).unwrap(), before_user);
+    assert_eq!(fs::read(engine.lyrics_path("offline", &track)).unwrap(), before_guest);
+    assert_eq!(fs::read_dir(dir.0.join("personal-lyrics/vk-31")).unwrap().count(), 1);
+    // Edits from the new (offline) session still work.
+    assert_eq!(send(&mut engine, set(7))["offset"], 7.0);
+}
+
+#[test]
+fn stale_local_commands_cannot_read_or_change_the_new_sessions_files_or_queue() {
+    let dir = DataDir::new();
+    let mut engine = new_engine_with_data_dir(Some(dir.0.clone()));
+    let track = sample_queue().tracks.remove(0);
+    let key = track.id();
+    let taste = dir.0.join("taste-offline.json");
+    let rules = dir.0.join("smart-rules-offline.json");
+    assert_eq!(send(&mut engine, json!({"command":"set_taste","preferences":{"tracks":[key]}})), Value::Null);
+    assert_eq!(send(&mut engine, json!({"command":"save_smart_rules","rules":[]})), Value::Null);
+    let saved_taste = fs::read(&taste).unwrap();
+    let saved_rules = fs::read(&rules).unwrap();
+    let queue_path = engine.history_path("offline");
+    archive_queue(&queue_path, sample_queue()).unwrap();
+    let history = send(&mut engine, json!({"command":"queue_history"}));
+    let id = history[0]["id"].clone();
+    engine.app.sign_in(Session {
+        user_id: Some(31), access_token: "fixture".into(), expires_at: None,
+        api_user_agent: "fixture".into(), refresh_cookie: String::new(), web_user_agent: "fixture".into(),
+    });
+    let stale = engine.app.session_generation();
+    engine.app.sign_out(); // automatic expiration uses the same Core generation fence
+    for cmd in [
+        json!({"command":"queue_history"}), json!({"command":"restore_queue","id":id}),
+        json!({"command":"smart_rules"}), json!({"command":"save_smart_rules","rules":[]}),
+        json!({"command":"taste_preferences"}), json!({"command":"set_taste","preferences":{"novelty":42}}),
+        json!({"command":"personal_lyrics","track":track}),
+        json!({"command":"reset_personal_lyrics","track":track}),
+    ] {
+        let kind = dispatch(&mut engine, serde_json::from_value(cmd).unwrap(), stale).unwrap_err().kind;
+        assert_eq!(kind, "cancelled");
+    }
+    assert_eq!(fs::read(taste).unwrap(), saved_taste);
+    assert_eq!(fs::read(rules).unwrap(), saved_rules);
+    assert!(engine.app.controller().queue_checkpoint().is_none());
+    assert!(!engine.lyrics_path("offline", &track).exists());
+    assert_eq!(engine.app.controller().recommendations(vec![track]).len(), 1);
+}

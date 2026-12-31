@@ -4,211 +4,341 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
-import android.support.v4.media.MediaMetadataCompat
-import android.support.v4.media.session.MediaSessionCompat
-import android.support.v4.media.session.PlaybackStateCompat
-import androidx.core.app.NotificationCompat
-import androidx.core.app.ServiceCompat
-import com.dec.privatemusic.player.PlayerApi
+import android.os.SystemClock
 import com.dec.privatemusic.player.PlayerState
-import com.dec.privatemusic.player.Track
-import com.dec.privatemusic.player.isPlayerStateEvent
-import com.dec.privatemusic.player.platformPlayerApi
-import java.net.URL
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.util.UUID
+import kotlin.math.abs
 
-/** Native Android transport controls backed by the same Rust engine as the Compose UI. */
-class PlaybackService : android.app.Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val json = Json { ignoreUnknownKeys = true }
-    private lateinit var api: PlayerApi
-    private lateinit var session: MediaSessionCompat
-    private var state = PlayerState()
-    private var artwork: Bitmap? = null
-    private var artworkKey: String? = null
+/** Android 26+ system transport. Native events only invalidate; only a fresh snapshot is displayed. */
+class PlaybackService : Service() {
+    private val app get() = application as PrivateMusicApplication
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val refresh = Channel<Unit>(Channel.CONFLATED)
+    private val instance = UUID.randomUUID().toString()
+    private lateinit var session: MediaSession
+    private lateinit var notifications: NotificationManager
+    private var inFlight = 0
+    private var startId = 0
+    private var isForeground = false
+    private var idleSince: Long? = null
+    private var last: PlayerState? = null
+    private var shownControl: String? = null
+    private var lastPublishedAt = 0L
+    private var picture: Bitmap? = null
+    private var pictureTask: Job? = null
+    private var artRevision = 0L
+    private var notificationKey: List<Any?>? = null
+
+    private val noisy = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) dispatch { it.suppress() }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        api = platformPlayerApi()
-        createChannel()
-        session = MediaSessionCompat(this, "PrivateMusic").apply {
-            setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() = command { api.toggle() }
-                override fun onPause() = command { api.toggle() }
-                override fun onSkipToNext() = command { api.next() }
-                override fun onSkipToPrevious() = command { api.previous() }
-                override fun onSeekTo(position: Long) = command { api.seek(position / 1000.0) }
+        notifications = getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL_ID, "Воспроизведение", NotificationManager.IMPORTANCE_LOW).apply {
+            setShowBadge(false)
+        })
+        session = MediaSession(this, "PrivateMusic").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() = button(PLAY)
+                override fun onPause() = button(PAUSE)
+                override fun onSkipToNext() = button(NEXT)
+                override fun onSkipToPrevious() = button(PREVIOUS)
+                override fun onSeekTo(pos: Long) = button(SEEK, pos)
+                override fun onStop() = stopSession()
             })
+            setSessionActivity(openApplication())
             isActive = true
         }
-        publish()
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, filter, RECEIVER_NOT_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(noisy, filter)
+
         scope.launch {
-            api.events().collect { raw -> decodeState(raw)?.let { update(it) } }
+            for (ignored in refresh) {
+                if (startId == 0) continue
+                try {
+                    val view = withContext(Dispatchers.IO) { app.playback.presentation() }
+                    update(view)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A broken/closed engine must not leave the previous account's metadata visible.
+                    clearAndStop()
+                } catch (_: LinkageError) {
+                    clearAndStop()
+                }
+                delay(120)
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            try { app.playback.events().collect { raw ->
+                val event = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                val type = (event?.get("type") as? JsonPrimitive)?.content
+                if (type == "session_expired") app.playback.invalidateAccountControls()
+                if (type == "state" || type == "queue" || type == "session_expired" || (type == null && event?.containsKey("status") == true)) {
+                    refresh.trySend(Unit)
+                }
+            } } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* the periodic authoritative snapshot is sufficient */ }
+            catch (_: LinkageError) { /* the foreground launch path will stop cleanly */ }
         }
         scope.launch {
             while (true) {
-                runCatching { api.state() }.onSuccess { update(it) }
-                delay(500)
+                refresh.trySend(Unit)
+                delay(if (last?.active == true || last?.track == null) 1_000 else 5_000)
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_TOGGLE -> command { api.toggle() }
-            ACTION_NEXT -> command { api.next() }
-            ACTION_PREVIOUS -> command { api.previous() }
+        this.startId = startId
+        val action = intent?.action
+        // Every startForegroundService / getForegroundService intent must be honored promptly.
+        // Do not wait on JNI, the native decoder, the network, or cached artwork.
+        if (!isForeground) {
+            session.setMetadata(null)
+            session.setPlaybackState(null)
+            notificationKey = null
+            promote(makeNotification(PlayerState()))
         }
-        publish()
-        return START_STICKY
-    }
-
-    private fun command(action: suspend () -> Unit) {
-        scope.launch {
-            runCatching { action() }
-            runCatching { api.state() }.onSuccess { update(it) }
-        }
-    }
-
-    private fun decodeState(raw: String): PlayerState? {
-        val body = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject ?: return null
-        if (!body.isPlayerStateEvent()) return null
-        return runCatching { json.decodeFromJsonElement(PlayerState.serializer(), body) }.getOrNull()
-    }
-
-    private fun update(next: PlayerState) {
-        val oldTrack = state.track
-        state = next
-        if (oldTrack?.artworkKey() != next.track?.artworkKey()) {
-            artwork = null
-            artworkKey = next.track?.artworkKey()
-            next.track?.artwork_url?.let { loadArtwork(it, artworkKey) }
-        }
-        publish()
-    }
-
-    private fun loadArtwork(url: String, key: String?) {
-        scope.launch {
-            val bitmap = withContext(Dispatchers.IO) {
-                runCatching {
-                    val connection = URL(url).openConnection().apply {
-                        connectTimeout = 5_000
-                        readTimeout = 5_000
-                    }
-                    connection.getInputStream().use(BitmapFactory::decodeStream)
-                }.getOrNull()
+        app.playbackForeground.enter(this)
+        if (action != ENSURE && intent?.getStringExtra(INSTANCE) == instance) {
+            val expected = intent.getStringExtra(EXPECTED)
+            if (expected != null && action in listOf(PLAY, PAUSE, NEXT, PREVIOUS)) {
+                dispatch { it.transport(action!!, expected) }
             }
-            if (bitmap != null && state.track?.artworkKey() == key) {
-                artwork = bitmap
-                publish()
+        }
+        refresh.trySend(Unit)
+        return START_NOT_STICKY
+    }
+
+    private fun dispatch(block: suspend (AndroidPlayback) -> Unit) {
+        inFlight++
+        scope.launch {
+            try { withContext(Dispatchers.IO) { block(app.playback) } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* A denied start/focus leaves the session paused. */ }
+            finally { inFlight--; refresh.trySend(Unit) }
+        }
+    }
+
+    private fun button(action: String, position: Long = 0L) {
+        val expected = shownControl ?: return
+        dispatch { it.transport(action, expected, position) }
+    }
+
+    private fun stopSession() {
+        val expected = shownControl ?: return
+        dispatch { playback ->
+            playback.stopSession(expected)?.let { lease ->
+                withContext(Dispatchers.Main.immediate) { clearAndStop(lease) }
             }
         }
     }
 
-    private fun publish() {
-        if (!::session.isInitialized) return
+    private fun update(view: Presentation) {
+        val now = SystemClock.elapsedRealtime()
+        val state = view.state
+        val prev = last
+        val active = state.active || view.waiting
+        // A start newer than the IO snapshot wins over a stale demotion.
+        if (!active && (inFlight != 0 || app.playbackForeground.revision() != view.lease)) {
+            refresh.trySend(Unit)
+            return
+        }
+        last = state
+        if (state.track == null && !active) {
+            clearAndStop(view.lease)
+            return
+        }
+        if (shownControl != view.controlKey || prev?.track?.artwork_url != state.track?.artwork_url) {
+            picture = null
+            pictureTask?.cancel()
+            val revision = ++artRevision
+            val url = state.track?.artwork_url
+            if (url != null) pictureTask = scope.launch {
+                val bitmap = withContext(Dispatchers.IO) { readMediaCover(url) }
+                if (bitmap != null && artRevision == revision) {
+                    picture = bitmap
+                    // Reconcile against a fresh native snapshot before publishing a late cover.
+                    notificationKey = null
+                    refresh.trySend(Unit)
+                }
+            }
+        }
+        shownControl = view.controlKey
+        val key = listOf(view.controlKey, state.track?.title, state.track?.artist, state.track?.album_title,
+            state.track?.artwork_url, state.status, state.can_next, durationMs(state.duration), picture)
+        val changed = notificationKey != key
+        val position = positionMs(state.position, state.duration)
+        val estimated = if (prev?.status == "playing") positionMs(prev.position, prev.duration) + (now - lastPublishedAt) else null
+        // Periodic re-anchoring also lets simple platform controllers read real progress
+        // without relying indefinitely on their own elapsed-time extrapolation.
+        if (changed || (estimated != null && (abs(position - estimated) > 1_000 || now - lastPublishedAt >= 5_000)) ||
+            (estimated == null && (prev == null || position != positionMs(prev.position, prev.duration)))) {
+            publishSession(state, position, now, changed)
+            lastPublishedAt = now
+        } else {
+            // Keep the baseline paired with the timestamp used to extrapolate media progress.
+            last = prev
+        }
+        val notification = if (changed || !isForeground && active) makeNotification(state) else null
+        if (active) {
+            idleSince = null
+            if (!isForeground) {
+                // Starting on demand must go through the platform's explicit FGS launch path.
+                if (notification != null) {
+                    promote(notification)
+                    app.playbackForeground.enter(this)
+                }
+            } else if (notification != null) notifications.notify(NOTIFICATION_ID, notification)
+        } else {
+            if (isForeground) {
+                if (!app.playbackForeground.ifCurrent(view.lease) {
+                    app.playbackForeground.leave(this)
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    isForeground = false
+                }) return
+            }
+            if (idleSince == null) idleSince = now
+            if (now - (idleSince ?: now) >= PAUSED_KEEP_MS) {
+                clearAndStop(view.lease)
+                return
+            }
+            if (notification != null) notifications.notify(NOTIFICATION_ID, notification)
+        }
+        notificationKey = key
+    }
+
+    private fun publishSession(state: PlayerState, position: Long, now: Long, metadata: Boolean) {
         val track = state.track
-        val playing = state.status == "playing"
-        val duration = state.duration.coerceAtLeast(0.0).toLong()
-        val position = state.position.coerceIn(0.0, state.duration.coerceAtLeast(state.position)).toLong()
-        session.setMetadata(MediaMetadataCompat.Builder()
-            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, track?.title ?: "Private Music")
-            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, track?.artist.orEmpty())
-            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, track?.album_title.orEmpty())
-            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration * 1000)
-            .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork)
-            .build())
-        session.setPlaybackState(PlaybackStateCompat.Builder()
-            .setActions(
-                PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
-                    PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                    PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or PlaybackStateCompat.ACTION_SEEK_TO,
-            )
-            .setState(
-                if (playing) PlaybackStateCompat.STATE_PLAYING else if (track != null) PlaybackStateCompat.STATE_PAUSED else PlaybackStateCompat.STATE_NONE,
-                position * 1000,
-                if (playing) 1f else 0f,
-            )
-            .build())
-        val notification = notification(track, playing, duration, position)
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            notification,
-            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
-        )
+        if (metadata) session.setMetadata(MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, track?.title ?: "Private Music")
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, track?.artist.orEmpty())
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, track?.album_title.orEmpty())
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs(state.duration))
+            .apply { picture?.let { putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) } }.build())
+        var actions = PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_STOP
+        if (state.can_next) actions = actions or PlaybackState.ACTION_SKIP_TO_NEXT
+        if (state.duration.isFinite() && state.duration > 0) actions = actions or PlaybackState.ACTION_SEEK_TO
+        val native = when (state.status) {
+            "playing" -> PlaybackState.STATE_PLAYING
+            "loading", "buffering" -> PlaybackState.STATE_BUFFERING
+            else -> if (track != null) PlaybackState.STATE_PAUSED else PlaybackState.STATE_NONE
+        }
+        session.setPlaybackState(PlaybackState.Builder().setActions(if (track == null) 0 else actions)
+            .setState(native, position, if (native == PlaybackState.STATE_PLAYING) 1f else 0f, now).build())
     }
 
-    private fun notification(track: Track?, playing: Boolean, duration: Long, position: Long): Notification {
-        val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(track?.title ?: "Private Music")
-            .setContentText(listOfNotNull(track?.artist?.takeIf { it.isNotBlank() }, "${time(position)} / ${time(duration)}").joinToString(" • "))
-            .setLargeIcon(artwork)
-            .setContentIntent(open)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setOnlyAlertOnce(true)
-            .setOngoing(playing)
-            .setProgress((duration * 1000).toInt(), (position * 1000).toInt(), duration <= 0)
-            .addAction(android.R.drawable.ic_media_previous, "Предыдущий", action(ACTION_PREVIOUS, 1))
-            .addAction(if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play, if (playing) "Пауза" else "Играть", action(ACTION_TOGGLE, 2))
-            .addAction(android.R.drawable.ic_media_next, "Следующий", action(ACTION_NEXT, 3))
-            .setStyle(androidx.media.app.NotificationCompat.MediaStyle()
-                .setMediaSession(session.sessionToken)
-                .setShowActionsInCompactView(0, 1, 2))
-            .build()
+    private fun openApplication(): PendingIntent = PendingIntent.getActivity(this, 0,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    private fun makeNotification(state: PlayerState): Notification {
+        val builder = Notification.Builder(this, CHANNEL_ID).setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(state.track?.title ?: "Private Music").setContentText(state.track?.artist)
+            .setLargeIcon(picture.takeIf { state.track != null }).setContentIntent(openApplication()).setCategory(Notification.CATEGORY_TRANSPORT)
+            .setOnlyAlertOnce(true).setOngoing(state.active)
+        val style = Notification.MediaStyle().setMediaSession(session.sessionToken)
+        val expected = shownControl.takeIf { state.track != null }
+        if (expected != null) {
+            fun add(action: String, icon: Int, label: String) {
+                val intent = Intent(this, PlaybackService::class.java).setAction(action)
+                    .setData(Uri.Builder().scheme("privatemusic-control").authority(instance)
+                        .appendPath(action).appendPath(expected).build())
+                    .putExtra(INSTANCE, instance).putExtra(EXPECTED, expected)
+                val pending = PendingIntent.getForegroundService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+                builder.addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this, icon), label, pending).build())
+            }
+            add(PREVIOUS, android.R.drawable.ic_media_previous, "Предыдущий")
+            if (state.active) add(PAUSE, android.R.drawable.ic_media_pause, "Пауза")
+            else add(PLAY, android.R.drawable.ic_media_play, "Играть")
+            if (state.can_next) add(NEXT, android.R.drawable.ic_media_next, "Следующий")
+            style.setShowActionsInCompactView(*(if (state.can_next) intArrayOf(0, 1, 2) else intArrayOf(0, 1)))
+        }
+        return builder.setStyle(style).build()
     }
 
-    private fun action(name: String, request: Int): PendingIntent = PendingIntent.getService(
-        this, request, Intent(this, PlaybackService::class.java).setAction(name),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
+    private fun promote(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        else startForeground(NOTIFICATION_ID, notification)
+        isForeground = true
+    }
 
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "Воспроизведение", NotificationManager.IMPORTANCE_LOW).apply {
-                setShowBadge(false)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            })
+    private fun clearAndStop(lease: Long = app.playbackForeground.revision()) {
+        app.playbackForeground.ifCurrent(lease) {
+            if (stopSelfResult(startId)) {
+                app.playbackForeground.leave(this)?.let(app::mediaServiceDestroyed)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                notifications.cancel(NOTIFICATION_ID)
+                isForeground = false
+                session.setMetadata(null)
+                session.setPlaybackState(null)
+                shownControl = null
+            }
         }
     }
 
     override fun onDestroy() {
-        session.release()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         scope.cancel()
+        app.playbackForeground.leave(this)?.let(app::mediaServiceDestroyed)
+        unregisterReceiver(noisy)
+        session.release()
+        notifications.cancel(NOTIFICATION_ID)
         super.onDestroy()
     }
-
-    private fun Track.artworkKey(): String = artwork_url ?: key
-    private fun time(seconds: Long): String = "%d:%02d".format(seconds / 60, seconds % 60)
 
     companion object {
         private const val CHANNEL_ID = "private_music_playback"
         private const val NOTIFICATION_ID = 41
-        const val ACTION_TOGGLE = "com.dec.privatemusic.action.TOGGLE"
-        const val ACTION_NEXT = "com.dec.privatemusic.action.NEXT"
-        const val ACTION_PREVIOUS = "com.dec.privatemusic.action.PREVIOUS"
+        private const val PAUSED_KEEP_MS = 120_000L
+        private const val INSTANCE = "instance"
+        private const val EXPECTED = "track"
+        internal const val ENSURE = "com.dec.privatemusic.media.ENSURE"
+        internal const val PLAY = "com.dec.privatemusic.media.PLAY"
+        internal const val PAUSE = "com.dec.privatemusic.media.PAUSE"
+        internal const val NEXT = "com.dec.privatemusic.media.NEXT"
+        internal const val PREVIOUS = "com.dec.privatemusic.media.PREVIOUS"
+        internal const val SEEK = "com.dec.privatemusic.media.SEEK"
     }
 }
+
+internal fun durationMs(seconds: Double): Long =
+    if (seconds.isFinite() && seconds > 0) (seconds * 1000).toLong() else 0L
+
+internal fun positionMs(position: Double, duration: Double): Long =
+    if (duration.isFinite() && duration > 0) durationMs(position).coerceAtMost(durationMs(duration)) else durationMs(position)

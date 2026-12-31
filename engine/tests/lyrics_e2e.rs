@@ -153,7 +153,15 @@ fn lrclib_down_but_vk_and_genius_say_none_is_not_found() {
 #[test]
 fn unauthorized_from_vk_still_propagates() {
     let lrclib = FakeApi::start(|_, _, _| (404, "{}".to_string()));
-    let vk = FakeApi::start(|_, _, _| (200, r#"{"error":{"error_code":5,"error_msg":"User authorization failed"}}"#.to_string()));
+    let vk = FakeApi::start(|path, _, _| {
+        // The token endpoint has a different response envelope. A malformed
+        // renewal is not evidence that the stored login has actually expired.
+        if path.starts_with("/web_token") {
+            (200, r#"{"type":"error","error":{"error_code":5}}"#.to_string())
+        } else {
+            (200, r#"{"error":{"error_code":5,"error_msg":"User authorization failed"}}"#.to_string())
+        }
+    });
     let error = app(&vk.base, &lrclib.base).lyrics(&track(Some(9))).unwrap_err();
     assert!(matches!(error, Error::Unauthorized), "{error:?}");
     assert_eq!(vk.call_count("/web_token"), 1);

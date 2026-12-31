@@ -441,6 +441,7 @@ impl Shared {
             match resolved{
                 Ok((fresh,url))=>shared.with(|inner,_|{
                     if inner.prepared_tag!=tag || inner.preparation_generation!=generation{return;}
+                    inner.prepared_lookup = None;
                     inner.queue.replace_track(&fresh);inner.fresh.insert(fresh.id(),inner.network_epoch);
                     shared.remote().send(crate::audio::Command::Prepare{track_id:fresh.id(),url,duration:f64::from(fresh.duration),fetch:config});
                 }),

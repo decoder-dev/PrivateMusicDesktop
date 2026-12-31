@@ -45,6 +45,19 @@ class RustPlayerApiTest {
     }
 
     @Test
+    fun explicitPauseAndResumeDoNotReadOrTogglePriorState() {
+        val transport = FakeTransport { "null" }
+        val api = RustPlayerApi(transport)
+        try {
+            repeat(2) { api.pausePlayback(); assertEquals("""{"command":"pause"}""", transport.lastCommand) }
+            repeat(2) { api.resumePlayback(); assertEquals("""{"command":"resume"}""", transport.lastCommand) }
+            assertEquals(4, transport.commandCount)
+        } finally {
+            api.close()
+        }
+    }
+
+    @Test
     fun stateSendsExactlyOneNativeCommand() = runBlocking {
         val transport = FakeTransport()
         val api = RustPlayerApi(transport)

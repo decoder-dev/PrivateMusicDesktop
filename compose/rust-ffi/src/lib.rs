@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+mod android_store;
 mod bridge;
 mod playback_storage;
 #[cfg(test)]
@@ -22,7 +24,7 @@ use pm_engine::controller::UiEvent;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 struct Engine {
@@ -39,6 +41,8 @@ enum Command {
     PlayTracks { tracks: Vec<Track>, index: usize },
     PlayRadio { source: RadioSource, tracks: Vec<Track>, index: usize, next_offset: Option<u32> },
     Toggle,
+    Pause,
+    Resume,
     Next,
     Previous,
     Seek { seconds: f64 },
@@ -127,8 +131,6 @@ fn new_engine_with_data_dir(data_dir: Option<PathBuf>) -> Engine {
 }
 
 fn build_engine(data_dir: Option<PathBuf>, client: VkClient) -> Engine {
-    let events = Arc::new(Mutex::new(bridge::Events::default()));
-    let event_sink = events.clone();
     let data_dir = data_dir
         .or_else(|| std::env::var_os("PM_DATA_DIR").map(PathBuf::from))
         .or_else(|| std::env::var_os("APPDATA").map(|path| PathBuf::from(path).join("PrivateMusicDesktop")))
@@ -138,8 +140,16 @@ fn build_engine(data_dir: Option<PathBuf>, client: VkClient) -> Engine {
     let store: Box<dyn SecretStore> = Box::new(
         KeyringStore::new("PrivateMusicDesktop").with_logout_marker(data_dir.join("session.signed-out")),
     );
+    // The context-free C ABI cannot access an Android Keystore. The actual APK
+    // uses the JNI constructor and injects its durable application-scoped backend.
     #[cfg(any(target_os = "android", test))]
     let store: Box<dyn SecretStore> = Box::<MemoryStore>::default();
+    build_engine_with_store(data_dir, client, store)
+}
+
+fn build_engine_with_store(data_dir: PathBuf, client: VkClient, store: Box<dyn SecretStore>) -> Engine {
+    let events = Arc::new(Mutex::new(bridge::Events::default()));
+    let event_sink = events.clone();
     let audio = AudioPreferences::load(&data_dir.join("audio-preferences.json"));
     let output_device = Arc::new(Mutex::new(audio.output_device.clone()));
     let device_for_sink = output_device.clone();
@@ -183,35 +193,66 @@ impl Engine {
         }
     }
 
-    fn account_file(&self, name: &str) -> Result<PathBuf, String> {
-        let scope = self.queue_scope().ok_or_else(|| "Профиль ещё не загружен.".to_owned())?;
-        Ok(self.data_dir.join(format!("{name}-{scope}.json")))
+    fn scope_at(&self, epoch: u64) -> Result<Option<String>, CommandError> {
+        Ok(self.app.with_session_generation(epoch, || self.queue_scope())?)
     }
 
-    fn taste(&self) -> Result<Taste, String> {
-        read_json(&self.account_file("taste")?).map_err(|error| format!("Не удалось открыть предпочтения: {error}"))
+    fn known_scope_at(&self, epoch: u64) -> Result<String, CommandError> {
+        self.scope_at(epoch)?.ok_or_else(|| CommandError::new("Профиль ещё не загружен.", "local"))
+    }
+
+    fn account_file(&self, scope: &str, name: &str) -> PathBuf {
+        self.data_dir.join(format!("{name}-{scope}.json"))
+    }
+
+    // Disk reads, parsing and staging never take the session lock. Revalidate at publication.
+    fn stage_local(path: &Path, value: &impl serde::Serialize, label: &str)
+        -> Result<playback_storage::StagedJson, CommandError> {
+        playback_storage::stage_json(path, value).map_err(|error| CommandError::new(format!("{label}: {error}"), "storage"))
+    }
+
+    fn commit_local(&self, epoch: u64, staged: playback_storage::StagedJson, label: &str) -> Result<(), CommandError> {
+        self.app.with_session_generation(epoch, || staged.commit())?
+            .map_err(|error| CommandError::new(format!("{label}: {error}"), "storage"))
+    }
+
+    fn taste(&self, epoch: u64) -> Result<Taste, CommandError> {
+        let path = self.account_file(&self.known_scope_at(epoch)?, "taste");
+        let value = read_json(&path).map_err(|error| format!("Не удалось открыть предпочтения: {error}"))?;
+        Ok(self.app.with_session_generation(epoch, || value)?)
     }
 
     fn apply_stored_taste(&self) {
+        let epoch = self.app.session_generation();
         // An unknown account, unreadable file or invalid preferences may never inherit
         // exclusions belonging to the account that just left.
-        let taste = self.taste().ok().filter(|taste| taste.validate().is_ok()).unwrap_or_default();
-        let _ = self.app.controller().set_taste(taste);
+        let taste = self.taste(epoch).ok().filter(|taste| taste.validate().is_ok()).unwrap_or_default();
+        let _ = self.app.with_session_generation(epoch, || self.app.controller().set_taste(taste));
     }
 
-    fn lyrics_path(&self, track: &Track) -> Result<PathBuf, String> {
-        let scope = self.queue_scope().ok_or_else(|| "Профиль ещё не загружен.".to_owned())?;
-        Ok(self.data_dir.join("personal-lyrics").join(scope).join(format!("{}.json", track.id())))
+    fn lyrics_path(&self, scope: &str, track: &Track) -> PathBuf {
+        self.data_dir.join("personal-lyrics").join(scope).join(format!("{}.json", track.id()))
     }
 
-    fn read_personal_lyrics(&self, track: &Track) -> Result<PersonalLyrics, String> {
-        let Some(_) = self.queue_scope() else { return Ok(PersonalLyrics::default()) };
-        read_json(&self.lyrics_path(track)?).map_err(|error| format!("Не удалось открыть личный текст: {error}"))
+    fn read_lyrics_at(path: &Path) -> Result<PersonalLyrics, CommandError> {
+        read_json(path).map_err(|error| CommandError::new(format!("Не удалось открыть личный текст: {error}"), "storage"))
     }
 
-    fn save_personal_lyrics(&self, track: &Track, value: PersonalLyrics) -> Result<Value, String> {
-        write_json(&self.lyrics_path(track)?, &value)
-            .map_err(|error| format!("Не удалось сохранить личный текст: {error}"))?;
+    fn read_personal_lyrics(&self, epoch: u64, track: &Track) -> Result<PersonalLyrics, CommandError> {
+        let Some(scope) = self.scope_at(epoch)? else { return Ok(PersonalLyrics::default()); };
+        let value = Self::read_lyrics_at(&self.lyrics_path(&scope, track))?;
+        Ok(self.app.with_session_generation(epoch, || value)?)
+    }
+
+    fn edit_personal_lyrics(&self, epoch: u64, track: &Track, reset: bool,
+        edit: impl FnOnce(&mut PersonalLyrics) -> Result<(), CommandError>) -> Result<Value, CommandError> {
+        // Resolve ONCE: an automatic expiration can occur while reading/parsing/editing.
+        let path = self.lyrics_path(&self.known_scope_at(epoch)?, track);
+        let mut value = if reset { PersonalLyrics::default() } else { Self::read_lyrics_at(&path)? };
+        edit(&mut value)?;
+        let label = "Не удалось сохранить личный текст";
+        let staged = Self::stage_local(&path, &value, label)?;
+        self.commit_local(epoch, staged, label)?;
         Ok(json!(value))
     }
 
@@ -219,20 +260,29 @@ impl Engine {
         self.data_dir.join(format!("queue-history-{scope}.json"))
     }
 
-    fn queue_history(&self) -> Result<Vec<Value>, String> {
-        let Some(scope) = self.queue_scope() else { return Ok(Vec::new()) };
+    fn queue_history(&self, epoch: u64) -> Result<Vec<Value>, CommandError> {
+        let Some(scope) = self.scope_at(epoch)? else { return Ok(Vec::new()); };
         let entries: Vec<SavedQueue> = read_json(&self.history_path(&scope))
             .map_err(|error| format!("Не удалось открыть историю очередей: {error}"))?;
-        Ok(entries.iter().filter_map(|entry| entry.summary(&scope)).take(10).collect())
+        let summaries = entries.iter().filter_map(|entry| entry.summary(&scope)).take(10).collect();
+        Ok(self.app.with_session_generation(epoch, || summaries)?)
     }
 
-    fn restore_queue(&self, id: &str) -> Result<(), String> {
-        let scope = self.queue_scope().ok_or_else(|| "Профиль ещё не загружен.".to_owned())?;
+    fn restore_queue(&self, epoch: u64, id: &str) -> Result<(), CommandError> {
+        let scope = self.known_scope_at(epoch)?;
         let entries: Vec<SavedQueue> = read_json(&self.history_path(&scope))
             .map_err(|error| format!("Не удалось открыть историю очередей: {error}"))?;
         let entry = entries.into_iter().find(|entry| entry.id(&scope) == id)
             .ok_or_else(|| "Эта очередь уже недоступна.".to_owned())?;
-        self.edit_queue(|| self.app.restore_queue_checkpoint(entry.checkpoint).map_err(|error| error.to_string()))
+        // restore_queue_checkpoint constructs local continuation callbacks; no VK call or disk
+        // access occurs here. Archive the prior queue only AFTER releasing the account lock.
+        let previous = self.app.with_session_generation(epoch, || -> pm_engine::Result<_> {
+            let previous = self.app.controller().queue_checkpoint();
+            self.app.restore_queue_checkpoint(entry.checkpoint)?;
+            Ok(previous)
+        })??;
+        self.archive_previous(previous.map(|checkpoint| (scope, checkpoint)));
+        Ok(())
     }
 
     fn edit_queue(&self, edit: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
@@ -240,6 +290,11 @@ impl Engine {
             self.app.controller().queue_checkpoint().map(|checkpoint| (scope, checkpoint))
         });
         edit()?;
+        self.archive_previous(previous);
+        Ok(())
+    }
+
+    fn archive_previous(&self, previous: Option<(String, pm_engine::controller::QueueCheckpoint)>) {
         if let Some((scope, checkpoint)) = previous {
             if let Err(error) = archive_queue(&self.history_path(&scope), checkpoint) {
                 self.events.lock().unwrap_or_else(|p| p.into_inner()).push(UiEvent::Error {
@@ -248,7 +303,6 @@ impl Engine {
                 });
             }
         }
-        Ok(())
     }
 
     fn update_audio(&mut self, next: AudioPreferences) -> Result<(), String> {
@@ -358,7 +412,7 @@ fn read_command(app: &App, command: &Command) -> Option<Result<Value, CommandErr
     Some(answer)
 }
 
-fn dispatch(engine: &mut Engine, command: Command) -> Result<Value, CommandError> {
+fn dispatch(engine: &mut Engine, command: Command, epoch: u64) -> Result<Value, CommandError> {
     let app = &engine.app;
     let controller = app.controller();
     match command {
@@ -370,13 +424,15 @@ fn dispatch(engine: &mut Engine, command: Command) -> Result<Value, CommandError
             app.play_radio_from(source, tracks, index, next_offset).map_err(|error| error.to_string())
         })?,
         Command::Toggle => controller.toggle(),
+        Command::Pause => controller.pause(),
+        Command::Resume => controller.resume(),
         Command::Next => controller.next(),
         Command::Previous => controller.previous(),
         Command::Seek { seconds } => controller.seek(seconds),
         Command::SetVolume { volume } => controller.set_volume(volume),
         Command::Jump { index } => controller.jump(index),
-        Command::QueueHistory => return Ok(Value::Array(engine.queue_history()?)),
-        Command::RestoreQueue { id } => engine.restore_queue(&id)?,
+        Command::QueueHistory => return Ok(Value::Array(engine.queue_history(epoch)?)),
+        Command::RestoreQueue { id } => engine.restore_queue(epoch, &id)?,
         Command::PlayNext { track } => controller.play_next(track),
         Command::PlayLast { track } => controller.play_last(track),
         Command::MoveUpcoming { from, to } => engine.edit_queue(|| {
@@ -417,8 +473,10 @@ fn dispatch(engine: &mut Engine, command: Command) -> Result<Value, CommandError
         Command::ListeningHistory => return Ok(json!(app.history())),
         Command::MonthPlays => return Ok(json!(app.month_plays())),
         Command::SmartRules => {
-            let rules: Option<Vec<SmartRule>> = read_json(&engine.account_file("smart-rules")?)
+            let path = engine.account_file(&engine.known_scope_at(epoch)?, "smart-rules");
+            let rules: Option<Vec<SmartRule>> = read_json(&path)
                 .map_err(|error| format!("Не удалось открыть правила: {error}"))?;
+            app.with_session_generation(epoch, || ())?;
             return Ok(json!(rules.unwrap_or_else(default_smart_rules)));
         }
         Command::SaveSmartRules { rules } => {
@@ -426,15 +484,20 @@ fn dispatch(engine: &mut Engine, command: Command) -> Result<Value, CommandError
             if rules.len() > 100 || !rules.iter().all(|rule| rule.valid() && ids.insert(&rule.id)) {
                 return Err(CommandError::invalid("Некорректные правила умных плейлистов."));
             }
-            write_json(&engine.account_file("smart-rules")?, &rules)
-                .map_err(|error| format!("Не удалось сохранить правила: {error}"))?;
+            let path = engine.account_file(&engine.known_scope_at(epoch)?, "smart-rules");
+            let label = "Не удалось сохранить правила";
+            engine.commit_local(epoch, Engine::stage_local(&path, &rules, label)?, label)?;
         }
-        Command::TastePreferences => return Ok(json!(engine.taste()?)),
+        Command::TastePreferences => return Ok(json!(engine.taste(epoch)?)),
         Command::SetTaste { preferences } => {
             preferences.validate()?;
-            write_json(&engine.account_file("taste")?, &preferences)
-                .map_err(|error| format!("Не удалось сохранить предпочтения: {error}"))?;
-            return encode_result(controller.set_taste(preferences));
+            let path = engine.account_file(&engine.known_scope_at(epoch)?, "taste");
+            let label = "Не удалось сохранить предпочтения";
+            let staged = Engine::stage_local(&path, &preferences, label)?;
+            app.with_session_generation(epoch, || -> Result<(), CommandError> {
+                staged.commit().map_err(|error| CommandError::new(format!("{label}: {error}"), "storage"))?;
+                Ok(controller.set_taste(preferences)?)
+            })??;
         }
         Command::RemoveListeningHistory { track_id } => {
             let removed = app.history_remove(&track_id)?;
@@ -465,31 +528,24 @@ fn dispatch(engine: &mut Engine, command: Command) -> Result<Value, CommandError
         }
         Command::Download { track } => return encode_result(app.download(&track)),
         Command::RemoveDownload { track_id } => return encode_result(app.remove_download(&track_id)),
-        Command::PersonalLyrics { track } => return Ok(json!(engine.read_personal_lyrics(&track)?)),
+        Command::PersonalLyrics { track } => return Ok(json!(engine.read_personal_lyrics(epoch, &track)?)),
         Command::SetLyricsOffset { track, offset } => {
             if !(-30.0..=30.0).contains(&offset) {
                 return Err(CommandError::invalid("Допустимый сдвиг текста от −30 до +30 секунд."));
             }
-            let mut entry = engine.read_personal_lyrics(&track)?;
-            entry.offset = offset;
-            return Ok(engine.save_personal_lyrics(&track, entry)?);
+            return engine.edit_personal_lyrics(epoch, &track, false, |entry| { entry.offset = offset; Ok(()) });
         }
         Command::SaveLyricsVersion { track, lyrics } => {
             if !validate_lyrics(&lyrics) {
                 return Err(CommandError::invalid("Некорректная версия текста."));
             }
-            let mut entry = engine.read_personal_lyrics(&track)?;
-            entry.lyrics = Some(lyrics);
-            return Ok(engine.save_personal_lyrics(&track, entry)?);
+            return engine.edit_personal_lyrics(epoch, &track, false, |entry| { entry.lyrics = Some(lyrics); Ok(()) });
         }
-        Command::ImportLyrics { track, raw } => {
-            let mut entry = engine.read_personal_lyrics(&track)?;
+        Command::ImportLyrics { track, raw } => return engine.edit_personal_lyrics(epoch, &track, false, |entry| {
             entry.lyrics = Some(imported_lrc(&raw)?);
-            return Ok(engine.save_personal_lyrics(&track, entry)?);
-        }
-        Command::ResetPersonalLyrics { track } => {
-            return Ok(engine.save_personal_lyrics(&track, PersonalLyrics::default())?);
-        }
+            Ok(())
+        }),
+        Command::ResetPersonalLyrics { track } => return engine.edit_personal_lyrics(epoch, &track, true, |_| Ok(())),
         Command::AddToLibrary { track } => return encode_result(app.add_to_library(&track)),
         Command::RemoveFromLibrary { track } => app.remove_from_library(&track)?,
         Command::SetShuffle { on } => controller.set_shuffle(on),
@@ -566,8 +622,9 @@ fn from_result(result: Result<Value, CommandError>) -> String {
 
 #[cfg(test)]
 fn command(engine: &mut Engine, raw: &str) -> String {
+    let epoch = engine.app.session_generation();
     from_result(serde_json::from_str(raw).map_err(|_| CommandError::invalid("Invalid native command"))
-        .and_then(|cmd| dispatch(engine, cmd)))
+        .and_then(|cmd| dispatch(engine, cmd, epoch)))
 }
 fn into_c(text: String) -> *mut c_char {
     CString::new(text.replace('\0', " ")).expect("NUL was removed").into_raw()
@@ -630,11 +687,12 @@ pub unsafe extern "C" fn pm_string_free(pointer: *mut c_char) {
 }
 #[cfg(target_os = "android")]
 mod android {
-    use super::{bridge, exec_handle, from_result, guarded, internal_error, new_engine_with_data_dir, CommandError};
+    use super::{android_store::AndroidSessionBlob, bridge, build_engine_with_store, exec_handle, from_result, guarded, internal_error, CommandError};
+    use pm_engine::{store::BackendStore, vk::VkClient};
     use jni::objects::{GlobalRef, JClass, JObject, JString};
     use jni::sys::{jlong, jstring};
     use jni::JNIEnv;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     // CPAL uses the Android application (not Activity) context. Hold its JNI global
@@ -646,21 +704,30 @@ mod android {
         mut env: JNIEnv, _class: JClass, context: JObject, data_dir: JString,
     ) -> jlong {
         guarded(|| 0, || {
-            let make = || -> Option<usize> {
+            let mut make = || -> Option<usize> {
                 let path: String = env.get_string(&data_dir).ok()?.into();
                 let path = PathBuf::from(path);
                 if !path.is_absolute() || context.is_null() { return None; }
+                // Resolve the application class on this Java entry thread, not from a
+                // Rust worker where FindClass would use the bootstrap class loader.
+                let session_store = AndroidSessionBlob::new(&mut env, &context).ok()?;
                 let mut retained = APPLICATION_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
                 if retained.is_none() {
                     let vm = env.get_java_vm().ok()?;
-                    let context = env.new_global_ref(context).ok()?;
+                    let context = env.new_global_ref(&context).ok()?;
+                    if context.as_obj().is_null() { return None; }
                     unsafe { ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), context.as_obj().as_raw().cast()); }
                     *retained = Some(context);
                 }
                 drop(retained);
-                bridge::register(new_engine_with_data_dir(Some(path)))
+                let client = VkClient::new().ok()?;
+                bridge::register(build_engine_with_store(path, client, Box::new(BackendStore::new(session_store))))
             };
-            make().unwrap_or(0) as jlong
+            let handle = make().unwrap_or(0);
+            if handle == 0 && env.exception_check().unwrap_or(true) {
+                let _ = env.exception_clear();
+            }
+            handle as jlong
         })
     }
 

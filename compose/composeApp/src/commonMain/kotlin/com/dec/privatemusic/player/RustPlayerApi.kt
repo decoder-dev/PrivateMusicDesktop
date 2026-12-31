@@ -55,6 +55,8 @@ class RustPlayerApi(
     })
 
     override suspend fun toggle() = unitCommand(buildJsonObject { put("command", "toggle") })
+    internal fun pausePlayback() = unitCommand(buildJsonObject { put("command", "pause") })
+    internal fun resumePlayback() = unitCommand(buildJsonObject { put("command", "resume") })
     override suspend fun next() = unitCommand(buildJsonObject { put("command", "next") })
     override suspend fun previous() = unitCommand(buildJsonObject { put("command", "previous") })
     override suspend fun seek(seconds: Double) = unitCommand(buildJsonObject {

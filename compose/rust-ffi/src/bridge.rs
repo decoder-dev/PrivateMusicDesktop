@@ -1,6 +1,6 @@
 //! Shared transport for JNA and JNI. Handles are monotonic opaque IDs, not dereferenceable
 //! addresses. Removing an ID only prevents new calls; an in-flight call owns an Arc.
-use super::{dispatch, from_result, read_command, Command, CommandError, Engine};
+use super::{dispatch, encode_result, from_result, read_command, Command, CommandError, Engine};
 use pm_engine::controller::UiEvent;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +48,7 @@ pub(super) struct Bridge {
     handover: RwLock<()>,
     generation: AtomicU64,
     commands: Mutex<Engine>,
+    offline_ops: Mutex<()>,
 }
 
 impl Bridge {
@@ -58,6 +59,7 @@ impl Bridge {
             handover: RwLock::new(()),
             generation: AtomicU64::new(0),
             commands: Mutex::new(engine),
+            offline_ops: Mutex::new(()),
         }
     }
 
@@ -114,6 +116,23 @@ impl Bridge {
             return answer;
         }
 
+        // A remote copy can be waiting on VK or the media source for a long time.
+        // Serialize downloads with each other and removals, never with transport or auth.
+        // Local imports have disjoint IDs; OfflineStore serializes actual index commits.
+        if matches!(command, Command::Download { .. } | Command::RemoveDownload { .. }) {
+            let _offline = self.offline_ops.lock().map_err(|_| invalid_state())?;
+            if self.account_epoch() != epoch { return Err(pm_engine::Error::Cancelled.into()); }
+            let answer = match command {
+                Command::Download { track } => encode_result(self.app.download_for_generation(&track, epoch.1)),
+                Command::RemoveDownload { track_id } => encode_result(self.app.with_session_generation(
+                    epoch.1, || self.app.remove_download(&track_id),
+                )?),
+                _ => unreachable!(),
+            };
+            if self.account_epoch() != epoch { return Err(pm_engine::Error::Cancelled.into()); }
+            return answer;
+        }
+
         // Mutable commands (including preferences and account-bound file writes) retain
         // the original ordering. Do not execute a queued old-generation write after auth.
         let mut engine = self.commands.lock().map_err(|_| invalid_state())?;
@@ -127,7 +146,7 @@ impl Bridge {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
-            let result = dispatch(&mut engine, command);
+            let result = dispatch(&mut engine, command, epoch.1);
             let latest_queue = engine.app.controller().queue_snapshot();
             let latest_state = UiEvent::State(engine.app.controller().state());
             let mut queue = self.events.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,7 +154,7 @@ impl Bridge {
             queue.push(latest_state);
             result
         } else {
-            dispatch(&mut engine, command)
+            dispatch(&mut engine, command, epoch.1)
         }
     }
 
@@ -466,4 +485,60 @@ mod tests {
         assert_eq!(response.unwrap(), Value::Null);
         assert_eq!(after["kind"], "cancelled");
     }
+    #[test]
+    fn blocked_download_does_not_hold_player_or_logout_and_never_commits_after_logout() {
+        let dir = crate::playback_tests::DataDir::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = pm_engine::vk::VkClient::with_base(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let id = register(crate::build_engine(Some(dir.0.clone()), client)).unwrap();
+        let login = json!({"command":"sign_in","session":{
+            "access_token":"synthetic-not-an-account","api_user_agent":"fixture",
+            "web_user_agent":"fixture","refresh_cookie":"","user_id":42
+        }});
+        assert_eq!(call(id, login), Value::Null);
+        let (seen, arrived) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let server = thread::spawn(move || {
+            // Hold the metadata response only. No stream URL or real media is supplied.
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut bytes = 0usize;
+            loop {
+                let mut header = String::new();
+                assert!(reader.read_line(&mut header).unwrap() > 0);
+                if header == "\r\n" { break; }
+                if let Some(size) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    bytes = size.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; bytes]).unwrap();
+            seen.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(8)).unwrap();
+            let data = r#"{"response":[]}"#;
+            let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", data.len(), data);
+        });
+        let download = thread::spawn(move || call(id, json!({"command":"download","track":{
+            "owner_id":42,"track_id":1,"title":"Fixture","artist":"Fixture","duration":180,"is_hq":false
+        }})));
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, completed) = mpsc::channel();
+        let transport = thread::spawn(move || {
+            // Both are *mutable* commands. A read-only player_state probe wouldn't catch the regression.
+            let control = call(id, json!({"command":"set_volume","volume":0.25}));
+            let logout = call(id, json!({"command":"sign_out"}));
+            let _ = done.send((control, logout));
+        });
+        let responses = completed.recv_timeout(Duration::from_secs(3));
+        let _ = release.send(());
+        transport.join().unwrap();
+        server.join().unwrap();
+        let stale = download.join().unwrap();
+        let cached = call(id, json!({"command":"downloads"}));
+        unregister(id);
+        assert_eq!(responses.unwrap(), (Value::Null, Value::Null));
+        assert_eq!(stale["kind"], "cancelled");
+        assert_eq!(cached, json!([]));
+    }
+
 }

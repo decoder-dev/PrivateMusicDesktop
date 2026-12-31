@@ -92,6 +92,28 @@ pub struct OfflineStore {
     index: Mutex<OfflineIndex>,
 }
 
+/// A complete private copy not yet in the index. Cancellation leaves previous
+/// entries intact and removes only this writer's exclusively created file.
+pub(crate) struct StagedRemote<'a> {
+    store: &'a OfflineStore,
+    entry: Option<OfflineTrack>,
+}
+
+impl StagedRemote<'_> {
+    pub(crate) fn commit(mut self) -> Result<OfflineTrack> {
+        let _write = self.store.writes.lock().unwrap_or_else(|p| p.into_inner());
+        self.store.commit_media(self.entry.take().expect("uncommitted remote file"))
+    }
+}
+
+impl Drop for StagedRemote<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            let _ = fs::remove_file(self.store.dir.join(entry.file));
+        }
+    }
+}
+
 fn media_exists(dir: &Path, entry: &OfflineTrack) -> bool {
     fs::symlink_metadata(dir.join(&entry.file))
         .is_ok_and(|file| file.is_file() && file.len() > 0 && file.len() == entry.bytes)
@@ -339,7 +361,10 @@ impl OfflineStore {
     }
 
     pub fn save(&self, track: &Track, kind: ElementaryKind, audio: &[u8]) -> Result<OfflineTrack> {
-        let _write = self.writes.lock().unwrap_or_else(|p| p.into_inner());
+        self.stage_remote(track, kind, audio)?.commit()
+    }
+
+    pub(crate) fn stage_remote(&self, track: &Track, kind: ElementaryKind, audio: &[u8]) -> Result<StagedRemote<'_>> {
         if track.track_id <= 0 || track.owner_id == 0 || audio.is_empty() {
             return Err(Error::InvalidRequest);
         }
@@ -356,12 +381,12 @@ impl OfflineStore {
             return Err(Error::Stream(format!("saving the download: {error}")));
         }
         disk::sync_directory(&self.dir.join(&file));
-        self.commit_media(OfflineTrack {
+        Ok(StagedRemote { store: self, entry: Some(OfflineTrack {
             track: Track { stream_url: None, ..track.clone() },
             file,
             bytes: audio.len() as u64,
             added: now(),
-        })
+        }) })
     }
 
     pub fn remove(&self, track_id: &str) -> Result<bool> {
@@ -432,6 +457,21 @@ mod tests {
         assert!(matches!(error, Error::Stream(_)));
         assert!(store.list().is_empty(), "the in-memory index rolls back");
         assert!(!dir.path().join("7_1.mp3").exists(), "the audio file is not left without an index");
+    }
+
+    #[test]
+    fn cancelling_a_staged_remote_copy_keeps_the_committed_file_and_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OfflineStore::open(dir.path()).unwrap();
+        let track = track(7, 42);
+        let old = store.save(&track, ElementaryKind::Mp3, b"old fixture").unwrap();
+        let files = fs::read_dir(dir.path()).unwrap().count();
+        let staged = store.stage_remote(&track, ElementaryKind::Mp3, b"new fixture").unwrap();
+        assert_eq!(store.list(), vec![old.clone()]);
+        assert_eq!(fs::read(dir.path().join(&old.file)).unwrap(), b"old fixture");
+        drop(staged);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), files);
+        assert_eq!(OfflineStore::open(dir.path()).unwrap().list(), vec![old]);
     }
 
     #[test]

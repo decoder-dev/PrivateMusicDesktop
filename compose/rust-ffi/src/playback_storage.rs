@@ -4,7 +4,7 @@ use pm_engine::lyrics::{parse_lrc, Lyrics};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufWriter, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -171,6 +171,28 @@ pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Resul
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    stage_json(path, value)?.commit()
+}
+
+/// Fully written in the destination directory. Dropping a cancelled edit only removes its
+/// own temporary file; the short commit phase only renames, it never serializes or fsyncs.
+pub(crate) struct StagedJson { temporary: Option<PathBuf>, destination: PathBuf }
+
+impl StagedJson {
+    pub(crate) fn commit(mut self) -> io::Result<()> {
+        fs::rename(self.temporary.as_ref().expect("uncommitted staging file"), &self.destination)?;
+        self.temporary = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedJson {
+    fn drop(&mut self) {
+        if let Some(path) = self.temporary.take() { let _ = fs::remove_file(path); }
+    }
+}
+
+pub(crate) fn stage_json(path: &Path, value: &impl Serialize) -> io::Result<StagedJson> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().ok_or_else(|| io::Error::other("missing parent directory"))?;
     fs::create_dir_all(parent)?;
@@ -191,14 +213,11 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> 
             Err(error) => return Err(error),
         }
     };
-    let result = (|| {
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() { let _ = fs::remove_file(temporary); }
-    result
+    let staged = StagedJson { temporary: Some(temporary), destination: path.to_owned() };
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    drop(writer); // Windows must be able to rename the closed file.
+    Ok(staged)
 }

@@ -1,5 +1,9 @@
 # Private Music for Android
 
+The current 1.x application is built from `compose/`. For the installable APK,
+see [Выпуск Android-версии](#выпуск-android-версии). The Tauri/WebView build
+and plugin details below describe the older 0.x client, not the current APK.
+
 Status: **sign-in and background playback are wired** (version 0.6.0 line). The app
 builds and packages; "Sign in" opens the VK screen of the `vk-login` plugin, and playback
 runs under the foreground service of the `media-session` plugin (notification, lock
@@ -43,7 +47,10 @@ Minimum Android is 8.0 (API 26); target SDK is 35 (compile SDK 36, which the Tau
 name is the workspace version; the version code is
 `major*10000 + minor*100 + patch` (0.6.0 is 600, 0.6.1 is 601, 0.6.2 is 602, 0.6.3 is 603, 0.6.4 is 604, 0.6.5 is 605).
 
-## Signing
+## Signing (legacy Tauri builds)
+
+The established Private Music signer already exists. Do not generate a replacement
+for an update; a new private fork needs its own application ID and key.
 
 Release builds are signed only when all four variables are set:
 
@@ -55,7 +62,7 @@ Sign afterwards, always with the same key:
 
     $ANDROID_HOME/build-tools/35.0.0/apksigner sign --ks release.jks --ks-key-alias privatemusic app-universal-release-unsigned.apk
 
-Create that keystore once and keep a backup outside the repository:
+For a **new, separately identified fork only**, create its keystore once and keep an offline backup:
 
     keytool -genkeypair -v -keystore release.jks -storetype PKCS12 \
       -keyalg RSA -keysize 2048 -validity 10000 -alias privatemusic \
@@ -210,38 +217,35 @@ tests. To check on a phone:
 
 ## Выпуск Android-версии
 
-The release workflow (`release.yml`, job `Android APK`) builds and verifies a **signed** arm64 release APK
-and attaches it as `PrivateMusic_<version>_android-arm64.apk` (it is also listed in
-`SHA256SUMS.txt`). The signing key is supplied through GitHub Actions secrets, written only to a temporary
-runner file and removed after the build. It never enters the repository. Download this APK directly
-from the same release as the desktop installers; no manual signing or re-upload is needed.
+For the current Compose application, download
+`PrivateMusic_<version>_android-arm64.apk` from the same
+[GitHub Release](https://github.com/decoder-dev/PrivateMusicDesktop/releases)
+as the desktop installers. Its SHA-256 is listed in `SHA256SUMS.txt`. No
+manual signing is needed. Copy the APK to an arm64 phone and open it, or use
+`adb install -r PrivateMusic_<version>_android-arm64.apk` to update an
+existing installation. If prompted on Android 8+, allow installation from
+the specific file manager or browser you used.
 
-Installing:
+The [release workflow](../.github/workflows/release.yml) only publishes on a
+**pushed version tag**, after the exact tag passes the Compose preflight and
+all package builds. The `Android release APK` job requires the repository
+secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+`ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`. The keystore is written to
+a temporary runner file and removed after signing. Keep an independent
+secure backup; it cannot be recovered from GitHub Secrets.
 
-* with a cable: `adb install PrivateMusic_<version>_android-arm64.apk` (`-r` to update);
-* or copy the APK to the phone, open it from a file manager or the browser's downloads and allow
-  "Install unknown apps" for that app (Settings, Apps, Special access). Android 8+ asks per app.
+The APK must have the expected application ID, a version code above the v1.0.1
+baseline, and the same signing certificate as v1.0.1. The certificate check
+uses the public fingerprint in [the APK verifier](../scripts/verify-compose-apk.py).
+Missing credentials, an unsigned APK, or a different signer **block publication**.
+Never uninstall the existing app merely to bypass a signer mismatch: doing so
+can delete its data and session.
 
-Updates install over the previous version **only if it was signed with the same key** (and the version code
-is higher: it grows with the version, `0.6.1` = 601). A different key means uninstalling first, which also
-removes the signed-in session. Keep the keystore and its passwords backed up: without the key there are no
-updates for the installed copies.
+Pull requests and manual runs (even on an existing tag) do not publish or
+receive the release signing key. An Android package from those checks is a
+temporary `*-ci-only.apk` Actions artifact, not an update to distribute.
 
-Release signing uses **all four** repository secrets. The `Android APK` job signs the APK itself
-(Gradle reads them; the key is a temporary file removed at the end) and the asset is named
-`PrivateMusic_<version>_android-arm64.apk` without "unsigned":
-
-    ANDROID_KEYSTORE_BASE64    the keystore file, base64 (`base64 -w0 release.jks`)
-    ANDROID_KEYSTORE_PASSWORD  ANDROID_KEY_ALIAS  ANDROID_KEY_PASSWORD
-
-If any secret is missing, the job still publishes an installable APK, but it is signed with a
-**temporary debug key** created for that run and the GitHub release notes say so. That APK installs
-on a phone, will not update a copy signed with the stable key, and the next release will not install
-over it. Standalone
-Android CI still builds unsigned test artifacts. The shared release waits for all
-platform builds, including Android: a failed Android build prevents publication of a partial release.
-
-## CI
+## CI (legacy Tauri Android)
 
 Workflow `.github/workflows/android.yml` ("Android"). The shared development branch is `main`. It runs on pushes to `main`, on pull
 requests that touch the Android-relevant paths (`src-tauri`, `plugins`, `engine`, `native`, `ui`, Cargo files,

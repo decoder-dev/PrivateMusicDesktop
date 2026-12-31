@@ -280,12 +280,22 @@ fn a_cdn_cooldown_does_not_skip_tracks_or_trigger_a_stall_and_pause_cancels_it()
     let media = FakeApi::start_with_headers(|_,_,_|(429,"{}".into(),vec![("Retry-After","120".into())]));
     let vk = FakeApi::start(|_,_,_|(200,"{}".into()));
     let rig=rig(&vk.base,1.0);
-    rig.controller.set_recovery_policy(RecoveryPolicy{time_scale:0.02,stall_after:Duration::from_secs(25),..RecoveryPolicy::default()});
+    // Give a cold loopback client and the audio worker time to deliver the *first*
+    // HTTP response on busy CI. Afterwards wait past this very same watchdog interval:
+    // an already announced 120-second cooldown must not be mistaken for a stalled decoder.
+    let stall = Duration::from_secs(3);
+    rig.controller.set_recovery_policy(RecoveryPolicy { time_scale: 1.0, stall_after: stall, ..RecoveryPolicy::default() });
     rig.controller.play_tracks(vec![track(1,Some(format!("{}/music",media.base))),track(2,None)],0);
     wait_for("service cooldown",|| !rig.recoveries(RecoveryPhase::Retrying).is_empty());
-    std::thread::sleep(Duration::from_millis(650));
-    assert_eq!(rig.recoveries(RecoveryPhase::Retrying).len(),1,"server wait is not a decoder stall");
-    assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event,UiEvent::Recovery{kind,retry_in_secs:Some(120),..} if kind=="service")));
+    std::thread::sleep(stall + Duration::from_millis(150));
+    let observed: Vec<_> = rig.events.lock().unwrap().iter().filter_map(|event| match event {
+        UiEvent::Recovery { kind, retry_in_secs, .. } => Some((kind.clone(), *retry_in_secs)),
+        _ => None,
+    }).collect();
+    assert_eq!(rig.recoveries(RecoveryPhase::Retrying).len(), 1,
+        "server wait is not a decoder stall: {observed:?}, fixture requests {}, API lookups {}", media.call_count("/music"), vk.call_count("audio.getById"));
+    assert!(observed.iter().any(|(kind, wait)| kind == "service" && *wait == Some(120)),
+        "observed recovery timers {observed:?}, fixture requests {}, API lookups {}", media.call_count("/music"), vk.call_count("audio.getById"));
     assert_eq!(rig.controller.state().track.as_ref().unwrap().track_id,1);
     assert_eq!(media.call_count("/music"),1);
     assert_eq!(vk.call_count("audio.getById"),0);

@@ -9,6 +9,8 @@ on:
       - "native/**"
       - "scripts/verify-compose-apk.py"
       - "scripts/test_compose_apk.py"
+      - "scripts/compose-android-smoke.py"
+      - "scripts/test_compose_smoke.py"
       - ".github/workflows/compose.yml"
   pull_request:
     paths:
@@ -17,6 +19,8 @@ on:
       - "native/**"
       - "scripts/verify-compose-apk.py"
       - "scripts/test_compose_apk.py"
+      - "scripts/compose-android-smoke.py"
+      - "scripts/test_compose_smoke.py"
       - ".github/workflows/compose.yml"
   workflow_dispatch:
   workflow_call:
@@ -105,17 +109,19 @@ jobs:
       - name: Build APK with Rust JNI library
         run: |
           . scripts/android-ci-env.sh >/dev/null
+          tasks=(:androidApp:assembleDebug)
           if [ "$ABI" = x86_64 ]; then
+            tasks+=(:androidApp:testDebugUnitTest)
             export CC_x86_64_linux_android="$NDK_BIN/x86_64-linux-android26-clang"
             export CXX_x86_64_linux_android="$NDK_BIN/x86_64-linux-android26-clang++"
             export AR_x86_64_linux_android="$NDK_BIN/llvm-ar"
             export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
           fi
           cd compose
-          gradle --no-daemon :androidApp:assembleDebug "-Dpm.rust.abi=$ABI"
+          gradle --no-daemon "${tasks[@]}" "-Dpm.rust.abi=$ABI"
       - name: Verify compiled APK manifest, signer, and JNI alignment
         run: |
-          python3 -m unittest discover -s scripts -p test_compose_apk.py
+          python3 -m unittest discover -s scripts -p 'test_compose_*.py'
           python3 scripts/verify-compose-apk.py compose/androidApp/build/outputs/apk/debug/androidApp-debug.apk --abi "$ABI"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

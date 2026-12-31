@@ -60,17 +60,29 @@ fun PrivateMusicApp(
     onImportLocalAudio: LocalAudioPicker? = null,
     onPickLrc: LrcPicker? = null,
 ) {
-    val state by viewModel.state.collectAsState()
-    val queue by viewModel.queue.collectAsState()
-    val playerError by viewModel.error.collectAsState()
+    val observedState by viewModel.state.collectAsState()
+    val observedQueue by viewModel.queue.collectAsState()
+    val observedError by viewModel.error.collectAsState()
     val session by sessionViewModel.state.collectAsState()
+    val playbackKey = session.playbackKey()
+    var boundPlaybackKey by remember(viewModel) { mutableStateOf<PlaybackSessionKey?>(null) }
+    val playerBound = boundPlaybackKey == playbackKey
+    val currentPlayerState = viewModel.state.value
+    val currentQueue = viewModel.queue.value
+    val currentError = viewModel.error.value
+    val state = if (!playerBound) PlayerState() else observedState.takeIf { it == currentPlayerState } ?: currentPlayerState
+    val queue = if (!playerBound) QueueEvent() else observedQueue.takeIf { it == currentQueue } ?: currentQueue
+    val playerError = if (!playerBound) null else observedError.takeIf { it == currentError } ?: currentError
     val catalogApi = remember(session.generation, session.signed_in) { platformCatalogApi() }
     // Platform API is often a shared singleton; account generation, not object
     // identity, owns the catalog and any in-flight results.
     val catalog = remember(catalogApi, session.generation, session.signed_in) { CatalogViewModel(catalogApi) }
     var libraryPath by remember(catalog) { mutableStateOf<List<LibrarySelection>>(emptyList()) }
-    val libraryState by catalog.libraryState.collectAsState()
-    val recommendationsState by catalog.recommendationsState.collectAsState()
+    val (libraryState, recommendationsState) = key(catalog) {
+        val library by catalog.libraryState.collectAsState()
+        val recommendations by catalog.recommendationsState.collectAsState()
+        library to recommendations
+    }
     val library = libraryState.items
     val recommendations = recommendationsState.value
     val tracks = when {
@@ -83,7 +95,10 @@ fun PrivateMusicApp(
 
     LaunchedEffect(viewModel) { viewModel.start(sessionViewModel::refresh) }
     LaunchedEffect(sessionViewModel) { sessionViewModel.start() }
-    LaunchedEffect(viewModel, session.signed_in, session.generation, session.profile?.id) { viewModel.bindSession(session) }
+    LaunchedEffect(viewModel, playbackKey) {
+        viewModel.bindSession(session)
+        boundPlaybackKey = playbackKey
+    }
     LaunchedEffect(catalog, session.signed_in) { if (session.signed_in) catalog.start() }
     LaunchedEffect(session.signed_in, screen) {
         if (!session.signed_in && !catalog.isDemo && screen.requiresSession()) {

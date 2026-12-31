@@ -421,6 +421,14 @@ impl Core {
         *Self::lock(&self.generation)
     }
 
+    /// Commit already prepared local work only for the session that requested it.
+    /// The callback must not perform network IO or re-enter the session generation lock.
+    pub fn with_session_generation<T>(&self, expected: u64, apply: impl FnOnce() -> T) -> Result<T> {
+        let generation = Self::lock(&self.generation);
+        if *generation != expected { return Err(Error::Cancelled); }
+        Ok(apply())
+    }
+
     fn lock<'a, T>(mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
         mutex.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -598,10 +606,15 @@ impl Core {
     /// Выполняет вызов VK с действительным токеном: обновляется до истечения срока действия и еще раз,
     /// если VK все равно отвечает на 401.
     pub fn api<T>(&self, call: impl Fn(&VkClient, &Session) -> Result<T>) -> Result<T> {
+        self.api_for_generation(None, call)
+    }
+
+    fn api_for_generation<T>(&self, expected: Option<u64>, call: impl Fn(&VkClient, &Session) -> Result<T>) -> Result<T> {
         let retry = !*Self::lock(&self.persistent);
         if retry { self.retry_session_storage(); }
         let (started, mut session) = {
             let generation = Self::lock(&self.generation);
+            if expected.is_some_and(|epoch| *generation != epoch) { return Err(Error::Cancelled); }
             (*generation, self.controller.session().ok_or(Error::Unauthorized)?)
         };
         let mut preflight_failure = None;
@@ -680,10 +693,17 @@ impl Core {
         }
         let started = *Self::lock(&self.generation);
         let profile = self.api(|client, session| client.profile(session))?;
-        let generation = Self::lock(&self.generation);
+        let mut generation = Self::lock(&self.generation);
         if *generation != started { return Err(Error::Unauthorized); }
         if let Some(mut session) = self.controller.session() {
             if session.user_id.is_some_and(|id| id != profile.id) {
+                // This is a confirmed conflicting identity, not a network
+                // failure. Never keep account-scoped data visible in this state.
+                *generation += 1;
+                self.clear_session();
+                drop(generation);
+                (self.emit)(UiEvent::SessionExpired);
+                (self.emit)(UiEvent::Error { kind: "unauthorized".into(), message: "VK account identity did not match. Sign in again.".into() });
                 return Err(Error::Format("session profile account mismatch".into()));
             }
             if session.user_id.is_none() {
@@ -749,29 +769,37 @@ impl Core {
     /// Скачивает трек для прослушивания без подключения. Сначала запрашивается новый адрес потока: срок
     /// действия адреса, хранящегося в окне, возможно, истек.
     pub fn download(&self, track: &Track) -> Result<OfflineTrack> {
+        self.download_for_generation(track, self.session_generation())
+    }
+
+    /// The caller can queue work without later adopting the credentials of a newer account.
+    pub fn download_for_generation(&self, track: &Track, started: u64) -> Result<OfflineTrack> {
+        self.with_session_generation(started, || ())?;
         let store = self.offline()?;
         if let Some(existing) = store.list().into_iter().find(|e| e.track.id() == track.id()) {
             if store.details(&track.id()).is_some_and(|details| details.available) {
-                return Ok(existing);
+                return self.with_session_generation(started, || existing);
             }
             // Запись в кэше может пережить файл, удаленный или усеченный за пределами приложения.
             // Загрузка и экспорт должен восстановить его вместо возврата успешного результата,
             // указывающего на отсутствие звука.
             // Keep the old index until the replacement has been committed.
         }
-        let started = *Self::lock(&self.generation);
         for attempt in 0..3 {
             let result = (|| {
                 if *Self::lock(&self.generation) != started { return Err(Error::Cancelled); }
-                let fresh = self.api(|client, session| client.refreshed_track(session, track))?;
+                let fresh = self.api_for_generation(Some(started), |client, session| client.refreshed_track(session, track))?;
+                self.with_session_generation(started, || ())?;
                 let url = fresh.stream_url.as_deref().ok_or(Error::Unavailable)?;
                 fetch_to_end(url, &self.controller.fetch_config())
             })();
             match result {
                 Ok((kind, audio)) => {
-                    let generation = Self::lock(&self.generation);
-                    if *generation != started { return Err(Error::Cancelled); }
-                    return store.save(&Track { stream_url: None, ..track.clone() }, kind, &audio);
+                    self.with_session_generation(started, || ())?;
+                    // Writing and syncing the media itself can be slow. Only publish the
+                    // already prepared file to the index if this account is still current.
+                    let staged = store.stage_remote(&Track { stream_url: None, ..track.clone() }, kind, &audio)?;
+                    return self.with_session_generation(started, || staged.commit())?;
                 }
                 Err(error) if attempt < 2 && (net::is_connectivity(&error) || matches!(error, Error::Http(401 | 403 | 404 | 410 | 408 | 429 | 500..=599))) => {
                     log::info!("download {}: refreshing the stream address (attempt {}/3)", error.kind(), attempt + 2);

@@ -1,108 +1,142 @@
 package com.dec.privatemusic.desktop
 
-import com.dec.privatemusic.player.PlayerApi
-import com.sun.jna.Library
+import com.dec.privatemusic.player.PlaybackSessionKey
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.Structure
-import java.util.Locale
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
+import com.sun.jna.win32.StdCallLibrary
 
-/** Best-effort global media keys on Windows; Android uses its native MediaSession instead. */
-class DesktopMediaKeys(private val api: PlayerApi) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    @Volatile private var running = false
-    @Volatile private var nativeThreadId = 0
+internal enum class MediaCommand(val winKey: Int) { Toggle(0xB3), Next(0xB0), Previous(0xB1) }
+
+/** The queue, registrations and message reads belong to one thread. Only wake() is cross-thread. */
+internal interface HotkeyPump {
+    fun register(id: Int, command: MediaCommand): Boolean
+    fun unregister(id: Int)
+    fun read(): Int? // null: quit/error; zero: wake/unrelated message
+    fun wake()
+}
+
+/** Optional global Windows keys. Menu commands remain available on every desktop. */
+internal class DesktopMediaKeys(
+    private val submit: (MediaCommand, PlaybackSessionKey) -> Unit,
+    private val open: (() -> HotkeyPump)? =
+        if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) ::WinHotkeyPump else null,
+) : AutoCloseable {
+    private val lock = Any()
+    private var closed = false
     private var worker: Thread? = null
-    private var user32: HotkeyApi? = null
+    private var pump: HotkeyPump? = null
+    private var owner: PlaybackSessionKey? = null
+    private var revision = 0L
 
-    fun start() {
-        if (running || !System.getProperty("os.name").lowercase(Locale.ROOT).contains("windows")) return
-        running = true
-        worker = Thread(::runNativeLoop, "private-music-media-keys").apply {
-            isDaemon = true
-            start()
-        }
+    fun update(newOwner: PlaybackSessionKey?): Unit = synchronized(lock) {
+        if (closed || open == null || owner == newOwner) return
+        owner = newOwner
+        revision++
+        if (worker == null) {
+            worker = Thread({ runLoop(open) }, "private-music-media-keys").apply { isDaemon = true; start() }
+        } else pump?.wake()
     }
 
-    private fun runNativeLoop() {
-        val native = runCatching { Native.load("user32", HotkeyApi::class.java) }.getOrNull() ?: return
-        val kernel = runCatching { Native.load("kernel32", KernelApi::class.java) }.getOrNull() ?: return
-        user32 = native
-        nativeThreadId = kernel.GetCurrentThreadId()
-        val registered = HOTKEYS.filter { (id, key) -> native.RegisterHotKey(null, id, MOD_NOREPEAT, key) }.map { it.first }
-        val message = HotkeyMessage()
-        while (running) {
-            val result = native.GetMessageW(message, null, 0, 0)
-            if (result <= 0) break
-            if (message.message == WM_HOTKEY) dispatch(Pointer.nativeValue(message.wParam).toInt())
-        }
-        registered.forEach { native.UnregisterHotKey(null, it) }
-        user32 = null
-        nativeThreadId = 0
-    }
-
-    private fun dispatch(id: Int) {
-        scope.launch {
-            runCatching {
-                when (id) {
-                    PLAY_PAUSE -> api.toggle()
-                    NEXT -> api.next()
-                    PREVIOUS -> api.previous()
+    private fun runLoop(open: () -> HotkeyPump) {
+        try {
+            val queue = open()
+            val registered = mutableMapOf<Int, MediaCommand>()
+            var applied = -1L
+            var nextId = 1
+            try {
+                synchronized(lock) { if (closed) return; pump = queue }
+                while (true) {
+                    val (epoch, scope) = synchronized(lock) { if (closed) return; revision to owner }
+                    if (applied != epoch) {
+                        registered.keys.forEach(queue::unregister)
+                        registered.clear()
+                        if (scope != null) {
+                            for (command in MediaCommand.entries) {
+                                // WM_HOTKEY from an earlier registration can still be queued.
+                                val id = nextId
+                                nextId = if (id == 0xbfff) 1 else id + 1
+                                if (queue.register(id, command)) registered[id] = command
+                            }
+                        }
+                        applied = epoch
+                    }
+                    val id = queue.read() ?: break
+                    val command = registered[id] ?: continue
+                    // submit only enqueues on PlayerViewModel. Never call the engine or block the EDT here.
+                    synchronized(lock) { if (!closed && revision == applied && scope != null) submit(command, scope) }
                 }
+            } finally {
+                synchronized(lock) { pump = null }
+                registered.keys.forEach(queue::unregister)
             }
+        } catch (_: LinkageError) {
+            // No usable native bindings. Do not lose the focused-window menu/keyboard controls.
+        } catch (_: Exception) {
+            // An OS without hotkey support must still be able to play music.
+        } finally {
+            synchronized(lock) { worker = null }
         }
     }
 
-    fun close() {
-        if (!running) return
-        running = false
-        val native = user32
-        val threadId = nativeThreadId
-        if (native != null && threadId != 0) native.PostThreadMessageW(threadId, WM_QUIT, null, null)
-        worker?.join(1_000)
-        worker = null
-        scope.cancel()
+    override fun close() {
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            owner = null
+            // No join on the Compose/AWT event thread. A close racing open is noticed before read.
+            pump?.wake()
+        }
+    }
+}
+
+private class WinHotkeyPump : HotkeyPump {
+    private val user32 = Native.load("user32", HotkeyApi::class.java)
+    private val kernel32 = Native.load("kernel32", KernelApi::class.java)
+    private val threadId = kernel32.GetCurrentThreadId()
+    private val message = HotkeyMessage()
+
+    init {
+        // PostThreadMessageW fails until this thread owns a message queue. Create it before publication.
+        user32.PeekMessageW(message, null, 0, 0, 0)
     }
 
-    private interface HotkeyApi : Library {
+    override fun register(id: Int, command: MediaCommand) = user32.RegisterHotKey(null, id, 0x4000, command.winKey)
+    override fun unregister(id: Int) { user32.UnregisterHotKey(null, id) }
+    override fun read(): Int? {
+        val result = user32.GetMessageW(message, null, 0, 0)
+        return if (result <= 0) null else if (message.message == 0x0312) Pointer.nativeValue(message.wParam).toInt() else 0
+    }
+
+    override fun wake() { user32.PostThreadMessageW(threadId, 0x8001, null, null) }
+
+    private interface HotkeyApi : StdCallLibrary {
         fun RegisterHotKey(window: Pointer?, id: Int, modifiers: Int, key: Int): Boolean
         fun UnregisterHotKey(window: Pointer?, id: Int): Boolean
+        fun PeekMessageW(message: HotkeyMessage, window: Pointer?, min: Int, max: Int, remove: Int): Boolean
         fun GetMessageW(message: HotkeyMessage, window: Pointer?, min: Int, max: Int): Int
         fun PostThreadMessageW(thread: Int, message: Int, wParam: Pointer?, lParam: Pointer?): Boolean
     }
 
-    private interface KernelApi : Library {
+    private interface KernelApi : StdCallLibrary {
         fun GetCurrentThreadId(): Int
     }
+}
 
-    @Structure.FieldOrder("hwnd", "message", "wParam", "lParam", "time", "point")
-    class HotkeyMessage : Structure() {
-        @JvmField var hwnd: Pointer? = null
-        @JvmField var message: Int = 0
-        @JvmField var wParam: Pointer? = null
-        @JvmField var lParam: Pointer? = null
-        @JvmField var time: Int = 0
-        @JvmField var point: NativePoint = NativePoint()
-    }
+// Complete Windows SDK MSG, including its reserved trailing field on 32-bit hosts.
+@Structure.FieldOrder("hwnd", "message", "wParam", "lParam", "time", "point", "lPrivate")
+internal class HotkeyMessage : Structure() {
+    @JvmField var hwnd: Pointer? = null
+    @JvmField var message: Int = 0
+    @JvmField var wParam: Pointer? = null
+    @JvmField var lParam: Pointer? = null
+    @JvmField var time: Int = 0
+    @JvmField var point: NativePoint = NativePoint()
+    @JvmField var lPrivate: Int = 0
+}
 
-    @Structure.FieldOrder("x", "y")
-    class NativePoint : Structure() {
-        @JvmField var x: Int = 0
-        @JvmField var y: Int = 0
-    }
-
-    companion object {
-        private const val PLAY_PAUSE = 1
-        private const val NEXT = 2
-        private const val PREVIOUS = 3
-        private const val WM_HOTKEY = 0x0312
-        private const val WM_QUIT = 0x0012
-        private const val MOD_NOREPEAT = 0x4000
-        private val HOTKEYS = listOf(PLAY_PAUSE to 0xB3, NEXT to 0xB0, PREVIOUS to 0xB1)
-    }
+@Structure.FieldOrder("x", "y")
+internal class NativePoint : Structure() {
+    @JvmField var x: Int = 0
+    @JvmField var y: Int = 0
 }
