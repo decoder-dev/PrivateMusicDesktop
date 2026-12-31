@@ -4,6 +4,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,11 +18,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Typography
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +49,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 
@@ -79,14 +91,25 @@ private val MusicColors = darkColorScheme(
     primaryContainer = SelectedPanel,
     onPrimaryContainer = Highlight,
     secondary = Color(0xFFACCAB6),
+    onSecondary = Color(0xFF14251B),
+    secondaryContainer = RaisedPanel,
+    onSecondaryContainer = TextStrong,
+    tertiary = Highlight,
+    onTertiary = Color(0xFF092411),
+    tertiaryContainer = SelectedPanel,
+    onTertiaryContainer = Highlight,
+    surfaceTint = Highlight,
     background = AppBackground,
     onBackground = TextStrong,
     surface = Panel,
     onSurface = TextStrong,
     surfaceVariant = RaisedPanel,
     onSurfaceVariant = TextMuted,
+    surfaceContainerLowest = ShellBackground,
+    surfaceContainerLow = AppBackground,
     surfaceContainer = Panel,
     surfaceContainerHigh = RaisedPanel,
+    surfaceContainerHighest = RaisedPanel,
     outline = Border,
     outlineVariant = Border,
     error = Color(0xFFFFB4A8),
@@ -166,6 +189,64 @@ internal fun CoverArt(
             )
         }
     }
+}
+
+/**
+ * A consistent music control painted over the platform Slider. Discrete steps,
+ * accessible range actions, keyboard focus and the caller's commit semantics
+ * remain native. Bipolar sound controls highlight the distance from zero.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MusicSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier,
+    onValueChangeFinished: () -> Unit,
+    enabled: Boolean = true,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    activeColor: Color = Highlight,
+    neutralValue: Float? = null,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val dragged by interaction.collectIsDraggedAsState()
+    val paint = if (enabled) activeColor else TextMuted.copy(alpha = 0.48f)
+    val span = valueRange.endInclusive - valueRange.start
+    fun fraction(v: Float) = ((v - valueRange.start) / span).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        onValueChangeFinished = onValueChangeFinished,
+        modifier = modifier,
+        enabled = enabled,
+        valueRange = valueRange,
+        steps = steps,
+        interactionSource = interaction,
+        colors = SliderDefaults.colors(activeTrackColor = paint, inactiveTrackColor = Border, thumbColor = TextStrong),
+        thumb = {
+            Box(Modifier.size(12.dp).clip(CircleShape).background(
+                if (!enabled) TextMuted else if (focused || dragged) Highlight else TextStrong))
+        },
+        track = { slider ->
+            val selected = fraction(slider.value)
+            val origin = neutralValue?.let { fraction(it) } ?: 0f
+            Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+                val corner = CornerRadius(size.height / 2f)
+                drawRoundRect(Border, cornerRadius = corner)
+                val from = minOf(origin, selected)
+                val to = maxOf(origin, selected)
+                val left = if (layoutDirection == LayoutDirection.Ltr) from else (1f - to)
+                if (to > from) drawRoundRect(paint, topLeft = Offset(left * size.width, 0f),
+                    size = Size((to - from) * size.width, size.height), cornerRadius = corner)
+                if (neutralValue != null) {
+                    val pivot = if (layoutDirection == LayoutDirection.Ltr) origin else 1f - origin
+                    drawCircle(TextMuted, radius = 1.4.dp.toPx(), center = Offset(size.width * pivot, size.height / 2f))
+                }
+            }
+        },
+    )
 }
 
 internal enum class MusicIcon {

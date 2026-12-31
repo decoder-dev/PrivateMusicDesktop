@@ -17,7 +17,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -91,7 +90,7 @@ internal fun AudioSettingsScreen(
                     Text("Плавный переход", style = MaterialTheme.typography.titleMedium)
                     Text(duration, color = if (preferences.prefetch) Highlight else TextMuted)
                 }
-                Slider(
+                MusicSlider(
                     value = fade,
                     onValueChange = { fade = it },
                     onValueChangeFinished = { viewModel.setTransitions(crossfadeSeconds = fade.toDouble()) },
@@ -185,8 +184,8 @@ private fun ProcessingSlider(
         Text(label, style = MaterialTheme.typography.titleMedium)
         Text(format(draft), color = if (enabled) Highlight else TextMuted)
     }
-    Slider(draft, { draft = it }, Modifier.fillMaxWidth().semantics { contentDescription = label },
-        enabled = enabled, valueRange = range, steps = steps, onValueChangeFinished = { onCommit(draft) })
+    MusicSlider(draft, { draft = it }, Modifier.fillMaxWidth().semantics { contentDescription = label },
+        enabled = enabled, valueRange = range, steps = steps, neutralValue = if (range.start < 0f && range.endInclusive > 0f) 0f else null, onValueChangeFinished = { onCommit(draft) })
 }
 
 @Composable

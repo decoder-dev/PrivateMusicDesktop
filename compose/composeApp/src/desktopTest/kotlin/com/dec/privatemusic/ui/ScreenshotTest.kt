@@ -1,12 +1,16 @@
 package com.dec.privatemusic.ui
 
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
@@ -25,6 +29,7 @@ import org.jetbrains.skia.Image
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -99,6 +104,34 @@ class ScreenshotTest {
     }
 
     @Test
+    fun slimSliderRetainsRealTapAndReleaseCommit() {
+        var value by mutableFloatStateOf(0.25f)
+        var commits = 0
+        ImageComposeScene(width = 320, height = 96) {
+            MusicTheme {
+                MusicSlider(value, { value = it }, Modifier.fillMaxWidth(), onValueChangeFinished = { commits++ })
+            }
+        }.use { scene ->
+            scene.render()
+            scene.sendPointerEvent(PointerEventType.Press, Offset(240f, 24f), type = PointerType.Touch)
+            scene.sendPointerEvent(PointerEventType.Release, Offset(240f, 24f), type = PointerType.Touch)
+            scene.render()
+            assertTrue(value in 0.65f..0.85f, "Actual slider target: $value")
+            assertEquals(1, commits)
+        }
+    }
+
+    @Test
+    fun realRecommendationCardsRender() {
+        renderScreen("recommendation-cards", 390, 844) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                PageTitle("Рекомендации")
+                RecommendedRail(demoTracks, null, false) { _, _ -> }
+            }
+        }
+    }
+
+    @Test
     fun fullPlayerAlwaysRendersAtAllTargetSizes() = runBlocking {
         val api = DemoPlayerApi()
         api.playTracks(demoTracks, 1)
@@ -166,13 +199,14 @@ class ScreenshotTest {
             assertEquals("Мой звук", viewModel.soundPresetPage.value.items.single().name)
             // Do not run Unconfined engine writes during ImageComposeScene's
             // initial snapshot composition. Its refresh uses the test dispatcher.
-            renderScreen("sound-presets") {
+            renderScreen("sound-presets", settle = { runCurrent() }) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SoundPresetPanel(viewModel, viewModel.audioPreferences.value)
                 }
             }
             runCurrent()
             assertEquals(1, viewModel.soundPresetPage.value.items.size)
+            assertFalse(viewModel.soundPresetBusy.value)
         } finally {
             viewModel.close()
         }
@@ -215,12 +249,14 @@ class ScreenshotTest {
         viewModel.close()
     }
 
-    private fun renderScreen(name: String, width: Int = 390, height: Int = 844, content: @Composable () -> Unit) {
+    private fun renderScreen(name: String, width: Int = 390, height: Int = 844, settle: () -> Unit = {}, content: @Composable () -> Unit) {
         ImageComposeScene(width = width, height = height) {
             MusicTheme {
                 Surface(Modifier.fillMaxSize()) { content() }
             }
         }.use { scene ->
+            scene.render()
+            settle()
             scene.render()
             save(scene.render(), name)
         }

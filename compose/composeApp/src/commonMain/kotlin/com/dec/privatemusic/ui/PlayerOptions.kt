@@ -19,7 +19,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -115,7 +114,7 @@ internal fun EqualizerScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                 ) {
                                     Text("${frequencies[index]} Гц", Modifier.width(66.dp),
                                         color = TextMuted, style = MaterialTheme.typography.labelMedium)
-                                    Slider(
+                                    MusicSlider(
                                         value = draft[index],
                                         onValueChange = { gain ->
                                             draft = draft.toMutableList().apply { this[index] = gain.roundToInt().toFloat() }
@@ -123,7 +122,7 @@ internal fun EqualizerScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
                                         onValueChangeFinished = { viewModel.setEqualizer(draft) },
                                         enabled = applied != null,
                                         valueRange = -12f..12f,
-                                        steps = 23,
+                                        steps = 23, neutralValue = 0f,
                                         modifier = Modifier.weight(1f).semantics { contentDescription = "${frequencies[index]} Гц" },
                                     )
                                     Text("${draft[index].roundToInt()} дБ", Modifier.width(42.dp),

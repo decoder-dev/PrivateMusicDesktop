@@ -18,9 +18,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -28,7 +25,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
@@ -434,7 +430,7 @@ private fun PositionControl(state: PlayerState, onSeek: (Double) -> Unit, inline
     val currentTime = formatTime(position.coerceIn(0f, duration).toInt())
     val totalTime = formatTime(state.duration.takeIf { it.isFinite() && it >= 0 }?.toInt() ?: 0)
     val slider: @Composable (Modifier) -> Unit = { modifier ->
-        MusicTransportSlider(
+        MusicSlider(
             value = position.coerceIn(0f, duration),
             onValueChange = { gate.preview(); requested = it },
             onValueChangeFinished = {
@@ -468,46 +464,11 @@ private fun PositionControl(state: PlayerState, onSeek: (Double) -> Unit, inline
 @Composable
 private fun VolumeControl(volume: Float, onCommit: (Float) -> Unit, modifier: Modifier) {
     var draft by remember { mutableStateOf<Float?>(null) }
-    MusicTransportSlider(
+    MusicSlider(
         value = draft ?: volume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f,
         onValueChange = { draft = it },
         onValueChangeFinished = { draft?.let(onCommit); draft = null },
         modifier = modifier,
-    )
-}
-
-/** Use the platform slider for touch, focus, keyboard and accessibility. Only
- * its painted track and thumb are replaced; the gesture/commit contract is unchanged. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun MusicTransportSlider(
-    value: Float,
-    onValueChange: (Float) -> Unit,
-    onValueChangeFinished: () -> Unit,
-    modifier: Modifier,
-    enabled: Boolean = true,
-    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
-    activeColor: Color = Highlight,
-) {
-    val paint = if (enabled) activeColor else TextMuted.copy(alpha = 0.48f)
-    Slider(
-        value = value,
-        onValueChange = onValueChange,
-        onValueChangeFinished = onValueChangeFinished,
-        modifier = modifier,
-        enabled = enabled,
-        valueRange = valueRange,
-        colors = SliderDefaults.colors(activeTrackColor = paint, inactiveTrackColor = Border, thumbColor = TextStrong),
-        thumb = {
-            Box(Modifier.size(12.dp).clip(CircleShape).background(if (enabled) TextStrong else TextMuted))
-        },
-        track = { slider ->
-            val fraction = ((slider.value - valueRange.start) / (valueRange.endInclusive - valueRange.start))
-                .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-            Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Border)) {
-                Box(Modifier.fillMaxHeight().fillMaxWidth(fraction).background(paint, CircleShape))
-            }
-        },
     )
 }
 

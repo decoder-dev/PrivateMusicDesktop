@@ -63,7 +63,7 @@ private enum class Screen(val title: String, val icon: MusicIcon) {
 
 private fun Screen.requiresSession() = this == Screen.Search || this == Screen.Mixes || this == Screen.Library || this == Screen.Smart || this == Screen.Taste
 
-private val MainScreens = listOf(Screen.Home, Screen.Search, Screen.Mixes, Screen.Downloads, Screen.Profile)
+private val MainScreens = listOf(Screen.Home, Screen.Search, Screen.Library, Screen.Downloads, Screen.Profile)
 
 @Composable
 fun PrivateMusicApp(
@@ -201,7 +201,7 @@ fun PrivateMusicApp(
                         .padding(if (wide) 8.dp else 0.dp),
                     horizontalArrangement = Arrangement.spacedBy(if (wide) 8.dp else 0.dp),
                 ) {
-                    if (wide) DesktopNavigation(screen, ::navigate)
+                    if (wide && screen != Screen.Player) DesktopNavigation(screen, ::navigate)
                     Box(
                         Modifier.weight(1f).fillMaxHeight()
                             .clip(RoundedCornerShape(if (wide) 10.dp else 0.dp)).background(AppBackground),
@@ -231,8 +231,9 @@ fun PrivateMusicApp(
                                     onOpenProfile = { navigate(Screen.Profile) },
                                     onOpenLibrary = { openLibrary(null) },
                                     onOpenSearch = { navigate(Screen.Search) },
-                                    onOpenMixes = { navigate(Screen.Mixes) },
+                                    onOpenMixes = { open(Screen.Mixes) },
                                     onOpenDownloads = { navigate(Screen.Downloads) },
+                                    onOpenLocalAudio = { navigate(Screen.LocalAudio) },
                                 )
                                 Screen.Player -> FullPlayer(
                                     state = state,
@@ -323,11 +324,15 @@ private fun DesktopNavigation(screen: Screen, navigate: (Screen) -> Unit) {
 @Composable
 private fun DesktopNavItem(destination: Screen, screen: Screen, navigate: (Screen) -> Unit) {
     val active = screen == destination
-    val color = if (active) TextStrong else TextMuted
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val color = if (active || focused || hovered) TextStrong else TextMuted
     Row(
         Modifier.fillMaxWidth().heightIn(min = 45.dp).clip(RoundedCornerShape(7.dp))
-            .background(if (active) RaisedPanel else Color.Transparent)
-            .selectable(active, role = Role.Tab) { navigate(destination) }.padding(horizontal = 10.dp),
+            .background(if (active || focused || hovered) RaisedPanel else Color.Transparent)
+            .selectable(selected = active, interactionSource = interaction, indication = LocalIndication.current,
+                role = Role.Tab, onClick = { navigate(destination) }).padding(horizontal = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -394,7 +399,7 @@ private fun MobileNavigation(screen: Screen, navigate: (Screen) -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (destination in MainScreens) {
-            val active = screen == destination
+            val active = screen == destination || (destination == Screen.Home && screen == Screen.Mixes)
             val color = if (active) TextStrong else TextMuted
             Column(
                 Modifier.weight(1f).heightIn(min = 58.dp).clip(RoundedCornerShape(12.dp))
@@ -409,7 +414,7 @@ private fun MobileNavigation(screen: Screen, navigate: (Screen) -> Unit) {
                 ) {
                     Glyph(destination.icon, Modifier.size(22.dp), if (active) Highlight else color)
                 }
-                Text(destination.title, color = color, fontSize = 10.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
+                Text(destination.title, color = color, fontSize = 11.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
             }
         }
     }
@@ -441,6 +446,7 @@ private fun HomeScreen(
     onOpenSearch: () -> Unit,
     onOpenMixes: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenLocalAudio: () -> Unit,
 ) {
     val libraryMode = signedIn && (libraryShown || libraryState.initialized && !libraryState.complete)
     var query by remember { mutableStateOf("") }
@@ -455,6 +461,7 @@ private fun HomeScreen(
     val filtering = libraryMode && (query.isNotBlank() || offlineOnly)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val roomy = maxWidth >= 620.dp
+        val showAlbum = roomy && visible.any { !it.album_title.isNullOrBlank() }
         val gutter = if (roomy) 28.dp else if (maxWidth < 360.dp) 16.dp else 20.dp
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -481,6 +488,17 @@ private fun HomeScreen(
                         Text("Твоя музыка в VK", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         Text("Войди, чтобы открыть медиатеку, поиск и персональные миксы.", color = TextMuted)
                         Button(onClick = onOpenProfile) { Text("Подключить VK") }
+                    }
+                }
+                item {
+                    Column(Modifier.fillMaxWidth().padding(top = 18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Без аккаунта", style = MaterialTheme.typography.titleLarge)
+                        Text("Открывай локальные файлы и доступные загрузки, даже без интернета.",
+                            color = TextMuted, style = MaterialTheme.typography.bodyMedium)
+                        QuickLinkGrid(listOf(
+                            QuickDestination("Мои файлы", MusicIcon.Note, Color(0xFF355D46), onOpenLocalAudio),
+                            QuickDestination("Загрузки", MusicIcon.Download, Color(0xFF6A4D37), onOpenDownloads),
+                        ), columns = 2)
                     }
                 }
             }
@@ -543,9 +561,9 @@ private fun HomeScreen(
                         RecommendedRail(visible, state.track?.key, roomy, onPlay)
                         Text("Все треки", style = MaterialTheme.typography.titleMedium, color = TextMuted)
                     }
-                } else if (roomy) item { TrackListHeading() }
+                } else if (roomy) item { TrackListHeading(showAlbum) }
                 itemsIndexed(visible, key = { _, track -> track.key }) { index, track ->
-                    TrackRow(track, state.track?.key == track.key, { onPlay(visible, index) }) {
+                    TrackRow(track, state.track?.key == track.key, { onPlay(visible, index) }, showAlbum = showAlbum) {
                         TrackActions(track, onPlayNext, onPlayLast, "Скачать трек", { onDownload(track) })
                     }
                 }
@@ -574,8 +592,13 @@ private fun HomeQuickLinks(roomy: Boolean, library: () -> Unit, search: () -> Un
         QuickDestination("Поиск", MusicIcon.Search, Color(0xFF39586A), search),
         QuickDestination("Загрузки", MusicIcon.Download, Color(0xFF6A4D37), downloads),
     )
+    QuickLinkGrid(links, columns = if (roomy) 4 else 2)
+}
+
+@Composable
+private fun QuickLinkGrid(links: List<QuickDestination>, columns: Int) {
     Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        links.chunked(if (roomy) 4 else 2).forEach { row ->
+        links.chunked(columns).forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.forEach { link ->
                     Row(
@@ -597,7 +620,7 @@ private fun HomeQuickLinks(roomy: Boolean, library: () -> Unit, search: () -> Un
 }
 
 @Composable
-private fun RecommendedRail(tracks: List<Track>, activeKey: String?, roomy: Boolean, onPlay: (List<Track>, Int) -> Unit) {
+internal fun RecommendedRail(tracks: List<Track>, activeKey: String?, roomy: Boolean, onPlay: (List<Track>, Int) -> Unit) {
     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         itemsIndexed(tracks.take(8), key = { _, track -> track.key }) { index, track ->
             Column(
@@ -622,10 +645,15 @@ private fun RecommendedRail(tracks: List<Track>, activeKey: String?, roomy: Bool
 }
 
 @Composable
-private fun TrackListHeading() {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun TrackListHeading(showAlbum: Boolean) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 9.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Spacer(Modifier.width(44.dp))
         Text("Название", Modifier.weight(1f), color = TextMuted, style = MaterialTheme.typography.labelMedium)
-        Text("Время", Modifier.padding(end = 58.dp), color = TextMuted, style = MaterialTheme.typography.labelMedium)
+        if (showAlbum) Text("Альбом", Modifier.weight(0.65f), color = TextMuted, style = MaterialTheme.typography.labelMedium)
+        Text("Время", Modifier.width(44.dp), color = TextMuted, style = MaterialTheme.typography.labelMedium,
+            textAlign = androidx.compose.ui.text.style.TextAlign.End)
+        Spacer(Modifier.width(48.dp))
     }
     Box(Modifier.fillMaxWidth().height(1.dp).background(Border.copy(alpha = 0.6f)))
 }
@@ -635,6 +663,7 @@ internal fun TrackRow(
     track: Track,
     active: Boolean,
     onClick: () -> Unit,
+    showAlbum: Boolean = false,
     endAction: (@Composable () -> Unit)? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -668,7 +697,11 @@ internal fun TrackRow(
             Text(track.artist, color = TextMuted,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(formatTime(track.duration), color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+        if (showAlbum) Text(track.album_title?.takeIf { it.isNotBlank() } ?: "—", Modifier.weight(0.65f),
+            color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(formatTime(track.duration), modifier = if (showAlbum) Modifier.width(44.dp) else Modifier,
+            color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+            textAlign = if (showAlbum) androidx.compose.ui.text.style.TextAlign.End else androidx.compose.ui.text.style.TextAlign.Start)
         endAction?.invoke()
     }
 }

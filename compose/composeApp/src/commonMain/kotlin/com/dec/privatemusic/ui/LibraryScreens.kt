@@ -4,6 +4,10 @@ package com.dec.privatemusic.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -14,6 +18,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dec.privatemusic.player.*
@@ -313,12 +319,18 @@ private fun FriendDetails(api: CatalogApi, friend: Profile, onBack: () -> Unit, 
 
 @Composable
 internal fun CollectionRow(title: String, detail: String, artwork: String?, key: String, onOpen: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(Panel).clickable(onClick = onOpen).padding(12.dp),
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).clip(RoundedCornerShape(8.dp))
+        .background(if (hovered || focused) RaisedPanel else Color.Transparent)
+        .clickable(interactionSource = interaction, indication = LocalIndication.current, role = Role.Button,
+            onClickLabel = title, onClick = onOpen).padding(horizontal = 10.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        CoverArt(Modifier.size(48.dp), artwork, key)
+        CoverArt(Modifier.size(48.dp), artwork, key, radius = 6)
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (detail.isNotBlank()) Text(detail, color = TextMuted, style = MaterialTheme.typography.bodySmall)
+            if (detail.isNotBlank()) Text(detail, color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Glyph(MusicIcon.Expand, Modifier.size(18.dp), Highlight)
     }

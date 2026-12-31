@@ -22,6 +22,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import coil3.compose.AsyncImage
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
@@ -61,7 +63,16 @@ fun ProfileScreen(
                     Modifier.size(72.dp).clip(CircleShape).background(RaisedPanel),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Glyph(if (session.signed_in) MusicIcon.Check else MusicIcon.Profile, Modifier.size(28.dp), Highlight)
+                    val initials = listOf(session.profile?.first_name, session.profile?.last_name)
+                        .mapNotNull { it?.trim()?.firstOrNull()?.uppercaseChar()?.toString() }.joinToString("")
+                    if (session.signed_in && initials.isNotBlank()) {
+                        Text(initials, style = MaterialTheme.typography.headlineMedium, color = Highlight)
+                    } else Glyph(MusicIcon.Profile, Modifier.size(28.dp), Highlight)
+                    val photo = session.profile?.photo_url
+                    if (session.signed_in && photo?.startsWith("https://", ignoreCase = true) == true) {
+                        AsyncImage(model = photo, contentDescription = null,
+                            modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+                    }
                 }
                 val name = listOf(session.profile?.first_name, session.profile?.last_name)
                     .filterNotNull().filter { it.isNotBlank() }.joinToString(" ")
@@ -446,12 +457,12 @@ fun LyricsScreen(
             itemsIndexed(lines) { index, line ->
                 Text(
                     line.text,
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp))
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
                         .background(if (index == currentLine) SelectedPanel else AppBackground)
                         .then(if (onSeek == null) Modifier else Modifier.clickable(onClickLabel = "Перейти к строке") { onSeek((line.time + shift).coerceAtLeast(0.0)) })
-                        .padding(12.dp),
-                    color = if (index == currentLine) Highlight else TextMuted,
-                    style = MaterialTheme.typography.titleMedium,
+                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                    color = if (index == currentLine) TextStrong else TextMuted,
+                    style = if (index == currentLine) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleLarge,
                 )
             }
             if (lyrics != null && lines.isEmpty()) {
