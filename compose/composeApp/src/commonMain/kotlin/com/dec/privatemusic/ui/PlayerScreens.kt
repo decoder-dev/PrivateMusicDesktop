@@ -304,7 +304,7 @@ private fun PlayerDetails(
         }
         Spacer(Modifier.height(12.dp))
         key(track?.key, state.queue_index) {
-            PositionControl(state) { target -> viewModel.seek(target, track?.key, state.queue_index) }
+            PositionControl(state, onSeek = { target -> viewModel.seek(target, track?.key, state.queue_index) })
         }
         if (state.supportsLongFormSkip) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
