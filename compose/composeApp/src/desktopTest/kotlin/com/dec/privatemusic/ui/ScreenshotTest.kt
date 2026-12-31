@@ -27,6 +27,9 @@ import kotlin.test.assertFalse
 import kotlin.test.assertEquals
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 
 @OptIn(ExperimentalComposeUiApi::class)
 class ScreenshotTest {
@@ -145,12 +148,31 @@ class ScreenshotTest {
             viewModel.setNormalization(true)
             renderScreen("player-history") { QueueHistoryScreen(viewModel, SessionState(), {}) }
             renderScreen("player-audio-settings") { AudioSettingsScreen(viewModel, {}) }
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun soundPresetsRenderFromLoadedState() = runTest {
+        val api = DemoPlayerApi()
+        val viewModel = PlayerViewModel(api, backgroundScope)
+        try {
+            viewModel.start()
+            viewModel.setNormalization(true)
             viewModel.saveSoundPreset("Мой звук")
+            runCurrent()
+            assertEquals("Мой звук", viewModel.soundPresetPage.value.items.single().name)
+            // Do not run Unconfined engine writes during ImageComposeScene's
+            // initial snapshot composition. Its refresh uses the test dispatcher.
             renderScreen("sound-presets") {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SoundPresetPanel(viewModel, AudioPreferences())
+                    SoundPresetPanel(viewModel, viewModel.audioPreferences.value)
                 }
             }
+            runCurrent()
+            assertEquals(1, viewModel.soundPresetPage.value.items.size)
         } finally {
             viewModel.close()
         }

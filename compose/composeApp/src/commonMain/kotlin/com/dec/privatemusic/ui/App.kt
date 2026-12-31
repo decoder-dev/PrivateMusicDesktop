@@ -455,7 +455,7 @@ private fun HomeScreen(
     val filtering = libraryMode && (query.isNotBlank() || offlineOnly)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val roomy = maxWidth >= 620.dp
-        val gutter = if (roomy) 34.dp else 20.dp
+        val gutter = if (roomy) 28.dp else if (maxWidth < 360.dp) 16.dp else 20.dp
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = gutter, end = gutter, top = if (roomy) 36.dp else 22.dp, bottom = 24.dp),
@@ -579,16 +579,16 @@ private fun HomeQuickLinks(roomy: Boolean, library: () -> Unit, search: () -> Un
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.forEach { link ->
                     Row(
-                        Modifier.weight(1f).heightIn(min = 56.dp).clip(RoundedCornerShape(7.dp))
-                            .background(RaisedPanel).clickable(role = Role.Button, onClick = link.action),
+                        Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(7.dp))
+                            .background(RaisedPanel).clickable(role = Role.Button, onClickLabel = link.title, onClick = link.action),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.size(56.dp).background(link.color), contentAlignment = Alignment.Center) {
-                            Glyph(link.icon, Modifier.size(23.dp), Color.White)
+                        Box(Modifier.width(40.dp).height(48.dp).background(link.color), contentAlignment = Alignment.Center) {
+                            Glyph(link.icon, Modifier.size(20.dp), Color.White)
                         }
-                        Text(link.title, Modifier.weight(1f).padding(horizontal = 10.dp),
-                            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(link.title, Modifier.weight(1f).padding(horizontal = 6.dp),
+                            style = MaterialTheme.typography.labelLarge, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

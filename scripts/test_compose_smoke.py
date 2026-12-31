@@ -36,6 +36,19 @@ class EmulatorContract(unittest.TestCase):
         with patch.object(smoke, "adb", side_effect=[b"1\n", b""]):
             smoke.require_clean_emulator()
 
+    def test_notification_isolation_restores_prior_mode_even_on_test_failure(self):
+        calls = []
+        replies = iter([b"0", b"0", b"1"])
+        def adb(*args):
+            calls.append(args)
+            return next(replies) if "get" in args else b""
+        with patch.object(smoke, "adb", side_effect=adb), patch.object(smoke.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "fixture failed"):
+                with smoke.quiet_emulator_notifications():
+                    raise RuntimeError("fixture failed")
+        self.assertIn(("shell", "cmd", "notification", "set_dnd", "priority"), calls)
+        self.assertEqual(calls[-1], ("shell", "cmd", "notification", "set_dnd", "all"))
+
     def test_repeated_play_waits_for_progress_after_second_dispatch(self):
         states = iter([1000, 1000, 2000])
         calls = []

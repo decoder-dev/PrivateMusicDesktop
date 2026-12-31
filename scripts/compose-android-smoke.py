@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -30,6 +31,28 @@ def require_clean_emulator():
     packages = adb("shell", "pm", "list", "packages", PACKAGE).decode().splitlines()
     if "package:" + PACKAGE in [line.strip() for line in packages]:
         raise RuntimeError("Private Music already exists on this emulator; use a clean test AVD")
+
+
+@contextmanager
+def quiet_emulator_notifications():
+    # The disposable emulator's SystemUI notification can legitimately request
+    # AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK, pausing our media by policy. Isolate
+    # that unrelated notification, not the actual media session or audio focus.
+    previous = adb("shell", "settings", "get", "global", "zen_mode").strip()
+    modes = {b"0": "all", b"null": "all", b"1": "priority", b"2": "none", b"3": "alarms"}
+    if previous not in modes:
+        raise RuntimeError("Could not establish the disposable emulator notification state")
+    try:
+        adb("shell", "cmd", "notification", "set_dnd", "priority")
+        for _ in range(10):
+            if adb("shell", "settings", "get", "global", "zen_mode").strip() == b"1":
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("Could not silence unrelated emulator notification alerts")
+        yield
+    finally:
+        adb("shell", "cmd", "notification", "set_dnd", modes[previous])
 
 
 def local_fixture(duration=90, sample_rate=48000):
@@ -127,25 +150,30 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     require_clean_emulator()
+    with quiet_emulator_notifications():
+        run_offline_smoke(args.apk, args.output)
+
+
+def run_offline_smoke(apk, output):
     try:
-        adb("install", "-g", args.apk)
+        adb("install", "-g", apk)
         seed_download()
         launch = adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/{ACTIVITY}").decode()
-        (args.output / "launch.txt").write_text(launch, encoding="utf-8")
+        (output / "launch.txt").write_text(launch, encoding="utf-8")
         if "Status: ok" not in launch:
             raise RuntimeError("Android did not launch Private Music")
-        find_label(args.output, "Главная")
-        (args.output / "home.png").write_bytes(adb("exec-out", "screencap", "-p"))
-        tap(find_label(args.output, "Профиль"))
-        tap(find_label(args.output, "Локальные файлы"))
-        tap(find_label(args.output, TITLE))
-        check_playback_state(args.output, "PLAYING", 3, require_progress=True)
-        (args.output / "offline-playback.png").write_bytes(adb("exec-out", "screencap", "-p"))
-        dispatch_twice(args.output, "pause", "PAUSED", 2)
-        dispatch_twice(args.output, "play", "PLAYING", 3)
+        find_label(output, "Главная")
+        (output / "home.png").write_bytes(adb("exec-out", "screencap", "-p"))
+        tap(find_label(output, "Профиль"))
+        tap(find_label(output, "Локальные файлы"))
+        tap(find_label(output, TITLE))
+        check_playback_state(output, "PLAYING", 3, require_progress=True)
+        (output / "offline-playback.png").write_bytes(adb("exec-out", "screencap", "-p"))
+        dispatch_twice(output, "pause", "PAUSED", 2)
+        dispatch_twice(output, "play", "PLAYING", 3)
         print("Android clean install, launch, local playback, and repeated pause/resume passed.")
     finally:
-        (args.output / "android-runtime.log").write_bytes(adb("logcat", "-d", "-s", "AndroidRuntime"))
+        (output / "android-runtime.log").write_bytes(adb("logcat", "-d", "-s", "AndroidRuntime"))
 
 
 if __name__ == "__main__":
