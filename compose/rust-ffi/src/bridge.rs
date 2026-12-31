@@ -394,7 +394,7 @@ mod tests {
         bridge.app.sign_in(pm_engine::vk::Session {
             access_token: "synthetic-not-an-account".into(), user_id: Some(11),
             expires_at: None, api_user_agent: "fixture".into(),
-            refresh_cookie: String::new(), web_user_agent: "fixture".into(),
+            refresh_cookie: String::new(), web_user_agent: "fixture".into(), vkid: None,
         });
         {
             let mut queue = bridge.events.lock().unwrap();

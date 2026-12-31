@@ -17,7 +17,7 @@ use pm_engine::Error;
 fn session(token: &str) -> Session {
     Session {
         access_token: token.into(), user_id: Some(7), expires_at: None, api_user_agent: "ua".into(),
-        refresh_cookie: "remixsid=c".into(), web_user_agent: "w".into(),
+        refresh_cookie: "remixsid=c".into(), web_user_agent: "w".into(), vkid: None,
     }
 }
 

@@ -20,6 +20,14 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Что нужно API от вошедшего в систему пользователя. Хранится приложением, никогда не регистрируется.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct VkIdRenewal {
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub device_id: String,
+    pub refresh_token: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     pub access_token: String,
     pub user_id: Option<i64>,
@@ -30,6 +38,9 @@ pub struct Session {
     /// Заголовок файла cookie, используемый для повторного выпуска токена без нового входа в систему.
     pub refresh_cookie: String,
     pub web_user_agent: String,
+    /// Official OAuth renewal is distinct from the old browser-cookie flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vkid: Option<VkIdRenewal>,
 }
 
 impl std::fmt::Debug for Session {
@@ -1809,7 +1820,7 @@ mod tests {
             expires_at: None,
             api_user_agent: "ua".into(),
             refresh_cookie: "remixsid=SECRET-COOKIE".into(),
-            web_user_agent: "wua".into(),
+            web_user_agent: "wua".into(), vkid: None,
         };
         let shown = format!("{s:?}");
         assert!(!shown.contains("SECRET"), "{shown}");

@@ -20,7 +20,7 @@ fn session(token: &str) -> Session {
         expires_at: None,
         api_user_agent: "agent-for-api".into(),
         refresh_cookie: "remixsid=cookie".into(),
-        web_user_agent: "agent-for-web".into(),
+        web_user_agent: "agent-for-web".into(), vkid: None,
     }
 }
 

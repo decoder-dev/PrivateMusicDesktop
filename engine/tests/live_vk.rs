@@ -12,7 +12,7 @@ fn bogus() -> Session {
         expires_at: None,
         api_user_agent: pm_engine::vk::API_USER_AGENT.into(),
         refresh_cookie: String::new(),
-        web_user_agent: "test".into(),
+        web_user_agent: "test".into(), vkid: None,
     }
 }
 

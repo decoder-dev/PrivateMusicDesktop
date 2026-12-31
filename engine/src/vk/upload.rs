@@ -294,7 +294,7 @@ mod tests {
             expires_at: None,
             api_user_agent: "test".into(),
             refresh_cookie: String::new(),
-            web_user_agent: "test".into(),
+            web_user_agent: "test".into(), vkid: None,
         };
         let result = client.save_audio_upload(
             &session,

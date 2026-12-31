@@ -24,7 +24,7 @@ fn app(dir: &std::path::Path) -> App {
 fn session(user: i64) -> Session {
     Session {
         access_token: "tok".into(), user_id: Some(user), expires_at: None, api_user_agent: "ua".into(),
-        refresh_cookie: "c".into(), web_user_agent: "w".into(),
+        refresh_cookie: "c".into(), web_user_agent: "w".into(), vkid: None,
     }
 }
 

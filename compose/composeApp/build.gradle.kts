@@ -72,6 +72,7 @@ compose.desktop {
     application {
         mainClass = "com.dec.privatemusic.desktop.MainKt"
         nativeDistributions {
+            modules("jdk.httpserver", "java.net.http")
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "PrivateMusic"
             packageVersion = "1.0.2"

@@ -228,7 +228,7 @@ fun PrivateMusicApp(
                                     onPlayNext = viewModel::playNext,
                                     onPlayLast = viewModel::playLast,
                                     onOpenQueue = ::openQueue,
-                                    onOpenProfile = { navigate(Screen.Profile) },
+                                    onOpenProfile = onLogin ?: { navigate(Screen.Profile) },
                                     onOpenLibrary = { openLibrary(null) },
                                     onOpenSearch = { navigate(Screen.Search) },
                                     onOpenMixes = { open(Screen.Mixes) },

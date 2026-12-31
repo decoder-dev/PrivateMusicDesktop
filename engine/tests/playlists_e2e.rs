@@ -22,7 +22,7 @@ fn app(vk: &str) -> App {
     );
     app.sign_in(Session {
         access_token: "tok".into(), user_id: Some(7), expires_at: None, api_user_agent: "ua".into(),
-        refresh_cookie: "c".into(), web_user_agent: "w".into(),
+        refresh_cookie: "c".into(), web_user_agent: "w".into(), vkid: None,
     });
     app
 }
@@ -138,7 +138,7 @@ fn a_discovery_write_is_not_retried_after_an_uncertain_response() {
 }
 
 fn cover_session() -> Session {
-    Session {access_token:"test-token".into(),user_id:Some(7),expires_at:None,api_user_agent:"ua".into(),refresh_cookie:String::new(),web_user_agent:String::new()}
+    Session {access_token:"test-token".into(),user_id:Some(7),expires_at:None,api_user_agent:"ua".into(),refresh_cookie:String::new(),web_user_agent:String::new(), vkid: None,}
 }
 #[test]
 fn cover_binding_uses_playlist_owner_and_the_opaque_upload_result() {

@@ -1,4 +1,5 @@
 pub mod auth;
+pub(crate) mod vkid;
 pub mod client;
 pub mod cover;
 pub mod model;

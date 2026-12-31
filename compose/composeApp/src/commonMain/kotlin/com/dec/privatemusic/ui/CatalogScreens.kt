@@ -117,7 +117,7 @@ fun ProfileScreen(
 }
 
 @Composable
-private fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Unit) {
+internal fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Unit) {
     var token by remember { mutableStateOf("") }
     var cookie by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -125,10 +125,10 @@ private fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Un
     val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("Сессия VK") },
+        title = { Text("Импорт собственной сессии VK") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("На компьютере можно подключить существующую сессию VK.", color = TextMuted)
+                Text("Дополнительный способ для уже авторизованной собственной сессии. Для обычного входа используйте VK ID.", color = TextMuted)
                 OutlinedTextField(
                     token, { token = it }, label = { Text("Токен доступа") },
                     singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation(),

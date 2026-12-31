@@ -119,7 +119,7 @@ fn previous_queues_survive_restart_and_restore_playback_order_and_radio_while_st
         expires_at: None,
         api_user_agent: String::new(),
         refresh_cookie: String::new(),
-        web_user_agent: String::new(),
+        web_user_agent: String::new(), vkid: None,
     }));
     assert_eq!(send(&mut engine, json!({"command":"queue_history"})), json!([]));
     assert!(send(&mut engine, json!({"command":"restore_queue", "id":id}))["error"].is_string());
@@ -150,7 +150,7 @@ fn smart_rules_and_taste_persist_with_account_scoping() {
         expires_at: None,
         api_user_agent: String::new(),
         refresh_cookie: String::new(),
-        web_user_agent: String::new(),
+        web_user_agent: String::new(), vkid: None,
     }));
     assert_eq!(send(&mut reopened, json!({"command":"smart_rules"})), defaults);
     assert_eq!(send(&mut reopened, json!({"command":"taste_preferences"}))["tracks"], json!([]));
@@ -442,7 +442,7 @@ fn implicit_expiry_between_personal_lyrics_read_and_commit_keeps_both_scopes_unc
     assert_eq!(send(&mut engine, set(2))["offset"], 2.0);
     engine.app.sign_in(Session {
         user_id: Some(31), access_token: "fixture".into(), expires_at: None,
-        api_user_agent: "fixture".into(), refresh_cookie: String::new(), web_user_agent: "fixture".into(),
+        api_user_agent: "fixture".into(), refresh_cookie: String::new(), web_user_agent: "fixture".into(), vkid: None,
     });
     let epoch = engine.app.session_generation();
     assert_eq!(send(&mut engine, set(5))["offset"], 5.0);
@@ -481,7 +481,7 @@ fn stale_local_commands_cannot_read_or_change_the_new_sessions_files_or_queue() 
     let id = history[0]["id"].clone();
     engine.app.sign_in(Session {
         user_id: Some(31), access_token: "fixture".into(), expires_at: None,
-        api_user_agent: "fixture".into(), refresh_cookie: String::new(), web_user_agent: "fixture".into(),
+        api_user_agent: "fixture".into(), refresh_cookie: String::new(), web_user_agent: "fixture".into(), vkid: None,
     });
     let stale = engine.app.session_generation();
     engine.app.sign_out(); // automatic expiration uses the same Core generation fence
