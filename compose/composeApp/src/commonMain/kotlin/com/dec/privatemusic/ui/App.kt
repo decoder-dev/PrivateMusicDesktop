@@ -2,9 +2,17 @@ package com.dec.privatemusic.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -17,11 +25,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -122,6 +133,7 @@ fun PrivateMusicApp(
 
     fun navigate(destination: Screen) {
         history = emptyList()
+        if (destination == Screen.Library) libraryPath = emptyList()
         screen = available(destination)
     }
 
@@ -155,32 +167,46 @@ fun PrivateMusicApp(
     bindBackHandler(screen != Screen.Home, ::goBack)
 
     MusicTheme {
-        BoxWithConstraints(Modifier.fillMaxSize().background(AppBackground)) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(ShellBackground)) {
             val wide = maxWidth >= 820.dp
-            Row(Modifier.fillMaxSize()) {
-                if (wide) DesktopNavigation(screen, ::navigate)
-                Scaffold(
-                    modifier = Modifier.weight(1f),
-                    containerColor = AppBackground,
-                    bottomBar = {
-                        Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
-                            if (state.track != null && screen != Screen.Player) {
-                                MiniPlayer(
-                                    state = state,
-                                    roomForControls = wide,
-                                    onOpen = ::openPlayer,
-                                    onToggle = viewModel::toggle,
-                                    onNext = viewModel::next,
-                                    onPrevious = viewModel::previous,
-                                    onQueue = ::openQueue,
-                                    onVolume = viewModel::setVolume,
-                                )
-                            }
-                            if (!wide && screen != Screen.Player) MobileNavigation(screen, ::navigate)
+            val showNowPlaying = maxWidth >= 1240.dp && state.track != null &&
+                screen in listOf(Screen.Home, Screen.Search, Screen.Library, Screen.Mixes)
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = ShellBackground,
+                contentColor = TextStrong,
+                bottomBar = {
+                    Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+                        if (state.track != null && screen != Screen.Player) {
+                            MiniPlayer(
+                                state = state,
+                                roomForControls = wide,
+                                onOpen = ::openPlayer,
+                                onToggle = viewModel::toggle,
+                                onNext = viewModel::next,
+                                onPrevious = viewModel::previous,
+                                onQueue = ::openQueue,
+                                onVolume = viewModel::setVolume,
+                                onSeek = { target -> viewModel.seek(target, state.track?.key, state.queue_index) },
+                                onShuffle = viewModel::toggleShuffle,
+                                onRepeat = viewModel::cycleRepeat,
+                            )
                         }
-                    },
-                ) { padding ->
-                    Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
+                        if (!wide && screen != Screen.Player) MobileNavigation(screen, ::navigate)
+                    }
+                },
+            ) { padding ->
+                Row(
+                    Modifier.fillMaxSize().padding(padding)
+                        .padding(if (wide) 8.dp else 0.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (wide) 8.dp else 0.dp),
+                ) {
+                    if (wide) DesktopNavigation(screen, ::navigate)
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight()
+                            .clip(RoundedCornerShape(if (wide) 10.dp else 0.dp)).background(AppBackground),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
                         Box(Modifier.widthIn(max = 1180.dp).fillMaxSize()) {
                             key(session.generation, session.signed_in) { when (screen) {
                                 Screen.Home -> HomeScreen(
@@ -201,10 +227,12 @@ fun PrivateMusicApp(
                                     onDownload = catalog::download,
                                     onPlayNext = viewModel::playNext,
                                     onPlayLast = viewModel::playLast,
-                                    onOpenPlayer = ::openPlayer,
                                     onOpenQueue = ::openQueue,
                                     onOpenProfile = { navigate(Screen.Profile) },
                                     onOpenLibrary = { openLibrary(null) },
+                                    onOpenSearch = { navigate(Screen.Search) },
+                                    onOpenMixes = { navigate(Screen.Mixes) },
+                                    onOpenDownloads = { navigate(Screen.Downloads) },
                                 )
                                 Screen.Player -> FullPlayer(
                                     state = state,
@@ -257,6 +285,7 @@ fun PrivateMusicApp(
                             } }
                         }
                     }
+                    if (showNowPlaying) NowPlayingRail(state, queue, ::openPlayer, ::openQueue, { open(Screen.Lyrics) })
                 }
             }
         }
@@ -266,48 +295,107 @@ fun PrivateMusicApp(
 @Composable
 private fun DesktopNavigation(screen: Screen, navigate: (Screen) -> Unit) {
     Column(
-        Modifier.width(210.dp).fillMaxHeight().background(Panel).statusBarsPadding().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        Modifier.width(214.dp).fillMaxHeight().clip(RoundedCornerShape(10.dp)).background(Panel)
+            .statusBarsPadding().verticalScroll(rememberScrollState()).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 26.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 22.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(Highlight),
-                contentAlignment = Alignment.Center,
-            ) {
-                Glyph(MusicIcon.Note, Modifier.size(22.dp), MaterialTheme.colorScheme.onPrimary)
+            Box(Modifier.size(36.dp).clip(CircleShape).background(Highlight), contentAlignment = Alignment.Center) {
+                Glyph(MusicIcon.Note, Modifier.size(21.dp), MaterialTheme.colorScheme.onPrimary)
             }
             Text("Private Music", color = TextStrong, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         }
-        for (destination in MainScreens) {
-            val active = screen == destination
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 50.dp).clip(RoundedCornerShape(14.dp))
-                    .background(if (active) SelectedPanel else Panel)
-                    .selectable(active, role = Role.Tab) { navigate(destination) }.padding(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val color = if (active) Highlight else TextMuted
-                Glyph(destination.icon, Modifier.size(20.dp), color)
-                Text(destination.title, color = color, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        for (destination in listOf(Screen.Home, Screen.Search, Screen.Mixes)) DesktopNavItem(destination, screen, navigate)
+        Text("ТВОЯ МЕДИАТЕКА", Modifier.padding(start = 11.dp, top = 26.dp, bottom = 7.dp),
+            style = MaterialTheme.typography.labelSmall, color = TextMuted, fontWeight = FontWeight.Bold)
+        for (destination in listOf(Screen.Library, Screen.Downloads, Screen.LocalAudio, Screen.ListeningHistory, Screen.Smart)) {
+            DesktopNavItem(destination, screen, navigate)
+        }
+        Spacer(Modifier.height(18.dp))
+        for (destination in listOf(Screen.Profile, Screen.Audio)) DesktopNavItem(destination, screen, navigate)
+    }
+}
+
+@Composable
+private fun DesktopNavItem(destination: Screen, screen: Screen, navigate: (Screen) -> Unit) {
+    val active = screen == destination
+    val color = if (active) TextStrong else TextMuted
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 45.dp).clip(RoundedCornerShape(7.dp))
+            .background(if (active) RaisedPanel else Color.Transparent)
+            .selectable(active, role = Role.Tab) { navigate(destination) }.padding(horizontal = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Glyph(destination.icon, Modifier.size(21.dp), if (active) Highlight else color)
+        Text(destination.title, color = color, style = MaterialTheme.typography.labelLarge,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun NowPlayingRail(
+    state: PlayerState,
+    queue: QueueEvent,
+    onOpenPlayer: () -> Unit,
+    onOpenQueue: () -> Unit,
+    onOpenLyrics: () -> Unit,
+) {
+    val track = state.track ?: return
+    val order = remember(queue) { if (queue.hasUsableOrder()) queue.playbackIndices else emptyList() }
+    val next = order.getOrNull(queue.currentPosition + 1)?.let(queue.tracks::getOrNull)
+        ?.takeIf { queue.current != null && queue.tracks.getOrNull(queue.current ?: -1)?.key == track.key && state.repeat != "one" }
+    Column(
+        Modifier.width(266.dp).fillMaxHeight().clip(RoundedCornerShape(10.dp)).background(Panel)
+            .verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Сейчас играет", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            GlyphButton(MusicIcon.Expand, "Открыть плеер", onOpenPlayer)
+        }
+        CoverArt(Modifier.fillMaxWidth().aspectRatio(1f).clickable(onClickLabel = "Открыть плеер", onClick = onOpenPlayer),
+            track.artwork_url, track.key, radius = 8)
+        Text(track.title, style = MaterialTheme.typography.headlineSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(track.artist, color = TextMuted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        track.album_title?.takeIf { it.isNotBlank() }?.let {
+            Text(it, color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        FilledTonalButton(onClick = onOpenLyrics, modifier = Modifier.fillMaxWidth()) {
+            Glyph(MusicIcon.Lyrics, Modifier.size(17.dp), Highlight)
+            Spacer(Modifier.width(8.dp))
+            Text("Текст песни")
+        }
+        next?.let {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(RaisedPanel).padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Далее в очереди", style = MaterialTheme.typography.titleSmall)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CoverArt(Modifier.size(48.dp), it.artwork_url, it.key, radius = 5)
+                    Column(Modifier.weight(1f)) {
+                        Text(it.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                        Text(it.artist, maxLines = 1, overflow = TextOverflow.Ellipsis, color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             }
         }
+        TextButton(onClick = onOpenQueue, modifier = Modifier.fillMaxWidth()) { Text("Открыть очередь") }
     }
 }
 
 @Composable
 private fun MobileNavigation(screen: Screen, navigate: (Screen) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().background(Panel).padding(horizontal = 4.dp, vertical = 4.dp),
+        Modifier.fillMaxWidth().background(ShellBackground).padding(horizontal = 3.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (destination in MainScreens) {
             val active = screen == destination
-            val color = if (active) Highlight else TextMuted
+            val color = if (active) TextStrong else TextMuted
             Column(
                 Modifier.weight(1f).heightIn(min = 58.dp).clip(RoundedCornerShape(12.dp))
                     .selectable(active, role = Role.Tab) { navigate(destination) }.padding(vertical = 5.dp),
@@ -315,13 +403,13 @@ private fun MobileNavigation(screen: Screen, navigate: (Screen) -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
             ) {
                 Box(
-                    Modifier.width(39.dp).height(26.dp).clip(RoundedCornerShape(9.dp))
-                        .background(if (active) SelectedPanel else Panel),
+                    Modifier.width(40.dp).height(27.dp).clip(RoundedCornerShape(10.dp))
+                        .background(if (active) SelectedPanel else Color.Transparent),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Glyph(destination.icon, Modifier.size(18.dp), color)
+                    Glyph(destination.icon, Modifier.size(22.dp), if (active) Highlight else color)
                 }
-                Text(destination.title, color = color, fontSize = 10.sp, maxLines = 1, softWrap = false)
+                Text(destination.title, color = color, fontSize = 10.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
             }
         }
     }
@@ -347,10 +435,12 @@ private fun HomeScreen(
     onDownload: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
     onPlayLast: (Track) -> Unit,
-    onOpenPlayer: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenLibrary: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenMixes: () -> Unit,
+    onOpenDownloads: () -> Unit,
 ) {
     val libraryMode = signedIn && (libraryShown || libraryState.initialized && !libraryState.complete)
     var query by remember { mutableStateOf("") }
@@ -369,7 +459,7 @@ private fun HomeScreen(
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = gutter, end = gutter, top = if (roomy) 36.dp else 22.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             item {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -377,7 +467,9 @@ private fun HomeScreen(
                     GlyphButton(MusicIcon.Queue, "Очередь", onOpenQueue)
                 }
             }
-            state.track?.let { track -> item { PlayingFeature(track, roomy, onOpenPlayer) } }
+            if (signedIn) item {
+                HomeQuickLinks(roomy, onOpenLibrary, onOpenSearch, onOpenMixes, onOpenDownloads)
+            }
             if (!signedIn) {
                 item {
                     Column(
@@ -392,13 +484,17 @@ private fun HomeScreen(
                     }
                 }
             }
-            if (signedIn) item { TextButton(onOpenLibrary) { Text("Медиатека") } }
             if (playerError != null) item { ErrorNotice(playerError) }
             if (signedIn && libraryState.error != null) item {
                 ErrorNotice(libraryState.error)
                 TextButton(if (libraryState.initialized && libraryState.nextOffset != null) onLoadMore else onRefreshLibrary) { Text("Повторить загрузку медиатеки") }
             }
-            if (signedIn && libraryState.loading) item { Text("Загружаем медиатеку…", color = TextMuted) }
+            if (signedIn && libraryState.loading) item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Загружаем медиатеку…", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            }
             if (signedIn && !libraryMode && recommendationsState.error != null) item {
                 ErrorNotice(recommendationsState.error)
                 TextButton(onRefreshRecommendations) { Text("Повторить загрузку рекомендаций") }
@@ -408,9 +504,13 @@ private fun HomeScreen(
             }
             if (libraryMode) item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Моя музыка", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Моя музыка", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                        TextButton(onOpenLibrary) { Text("Коллекции") }
+                    }
                     OutlinedTextField(query, { query = it }, label = { Text("Поиск в медиатеке") }, singleLine = true,
-                        modifier = Modifier.fillMaxWidth())
+                        leadingIcon = { Glyph(MusicIcon.Search, Modifier.size(20.dp), TextMuted) },
+                        shape = RoundedCornerShape(9.dp), modifier = Modifier.fillMaxWidth())
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Box {
                             OutlinedButton(onClick = { sortMenu = true }) { Text(sort.label) }
@@ -432,20 +532,18 @@ private fun HomeScreen(
                         Text("${libraryState.items.size} из ${libraryState.total.coerceAtLeast(libraryState.items.size)} загружено. Поиск и сортировка пока по загруженной части.", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                         TextButton(onLoadAll, enabled = !libraryState.loading) { Text("Проверить оставшиеся страницы") }
                     }
-                    if (filtering) Text("Найдено: ${visible.size}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                    if (filtering && (!offlineOnly || downloadsState.initialized && !downloadsState.loading && downloadsState.error == null))
+                        Text("Найдено: ${visible.size}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                 }
             }
             if (visible.isNotEmpty()) {
-                if (!libraryMode) {
-                item {
-                    Text(
-                        "Рекомендации",
-                        Modifier.padding(top = 14.dp, bottom = 4.dp),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                }
+                if (!libraryMode) item {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Рекомендации", Modifier.padding(top = 14.dp), style = MaterialTheme.typography.titleLarge)
+                        RecommendedRail(visible, state.track?.key, roomy, onPlay)
+                        Text("Все треки", style = MaterialTheme.typography.titleMedium, color = TextMuted)
+                    }
+                } else if (roomy) item { TrackListHeading() }
                 itemsIndexed(visible, key = { _, track -> track.key }) { index, track ->
                     TrackRow(track, state.track?.key == track.key, { onPlay(visible, index) }) {
                         TrackActions(track, onPlayNext, onPlayLast, "Скачать трек", { onDownload(track) })
@@ -466,25 +564,70 @@ private fun HomeScreen(
     }
 }
 
+private data class QuickDestination(val title: String, val icon: MusicIcon, val color: Color, val action: () -> Unit)
+
 @Composable
-private fun PlayingFeature(track: Track, roomy: Boolean, onOpen: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp))
-            .background(Brush.horizontalGradient(listOf(SelectedPanel, Panel))).clickable(onClick = onOpen)
-            .padding(if (roomy) 24.dp else 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(15.dp),
-    ) {
-        val coverSize = if (roomy) 106.dp else 68.dp
-        CoverArt(Modifier.size(coverSize), track.artwork_url, track.key)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Сейчас играет", color = Highlight, style = MaterialTheme.typography.labelMedium)
-            Text(track.title, style = if (roomy) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(track.artist, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun HomeQuickLinks(roomy: Boolean, library: () -> Unit, search: () -> Unit, mixes: () -> Unit, downloads: () -> Unit) {
+    val links = listOf(
+        QuickDestination("Медиатека", MusicIcon.Note, Color(0xFF355D46), library),
+        QuickDestination("Миксы", MusicIcon.Mix, Color(0xFF51456B), mixes),
+        QuickDestination("Поиск", MusicIcon.Search, Color(0xFF39586A), search),
+        QuickDestination("Загрузки", MusicIcon.Download, Color(0xFF6A4D37), downloads),
+    )
+    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        links.chunked(if (roomy) 4 else 2).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { link ->
+                    Row(
+                        Modifier.weight(1f).heightIn(min = 56.dp).clip(RoundedCornerShape(7.dp))
+                            .background(RaisedPanel).clickable(role = Role.Button, onClick = link.action),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(56.dp).background(link.color), contentAlignment = Alignment.Center) {
+                            Glyph(link.icon, Modifier.size(23.dp), Color.White)
+                        }
+                        Text(link.title, Modifier.weight(1f).padding(horizontal = 10.dp),
+                            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
         }
-        Glyph(MusicIcon.Expand, Modifier.size(20.dp), Highlight)
     }
+}
+
+@Composable
+private fun RecommendedRail(tracks: List<Track>, activeKey: String?, roomy: Boolean, onPlay: (List<Track>, Int) -> Unit) {
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        itemsIndexed(tracks.take(8), key = { _, track -> track.key }) { index, track ->
+            Column(
+                Modifier.width(if (roomy) 166.dp else 140.dp).clip(RoundedCornerShape(8.dp))
+                    .background(Panel).clickable(role = Role.Button, onClickLabel = "Воспроизвести ${track.title}") { onPlay(tracks, index) }
+                    .padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+                    CoverArt(Modifier.matchParentSize(), track.artwork_url, track.key, radius = 6)
+                    Box(Modifier.align(Alignment.BottomEnd).padding(7.dp).size(36.dp).clip(CircleShape).background(Highlight),
+                        contentAlignment = Alignment.Center) {
+                        Glyph(MusicIcon.Play, Modifier.size(18.dp), MaterialTheme.colorScheme.onPrimary)
+                    }
+                }
+                Text(track.title, style = MaterialTheme.typography.titleSmall, color = if (activeKey == track.key) Highlight else TextStrong,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(track.artist, color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackListHeading() {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Название", Modifier.weight(1f), color = TextMuted, style = MaterialTheme.typography.labelMedium)
+        Text("Время", Modifier.padding(end = 58.dp), color = TextMuted, style = MaterialTheme.typography.labelMedium)
+    }
+    Box(Modifier.fillMaxWidth().height(1.dp).background(Border.copy(alpha = 0.6f)))
 }
 
 @Composable
@@ -494,21 +637,38 @@ internal fun TrackRow(
     onClick: () -> Unit,
     endAction: (@Composable () -> Unit)? = null,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val background = when {
+        active -> SelectedPanel
+        hovered || focused -> RaisedPanel
+        else -> Color.Transparent
+    }
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(13.dp))
-            .background(if (active) SelectedPanel else Panel).clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxWidth().heightIn(min = 58.dp).clip(RoundedCornerShape(7.dp))
+            .background(background).clickable(interactionSource = interaction, indication = LocalIndication.current,
+                role = Role.Button, onClickLabel = "Воспроизвести ${track.title}", onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        CoverArt(Modifier.size(43.dp), track.artwork_url, track.key, radius = 9)
+        Box(Modifier.size(44.dp)) {
+            CoverArt(Modifier.matchParentSize(), track.artwork_url, track.key, radius = 5)
+            if (hovered || focused) {
+                Box(Modifier.matchParentSize().clip(RoundedCornerShape(5.dp)).background(Color.Black.copy(alpha = 0.48f)),
+                    contentAlignment = Alignment.Center) {
+                    Glyph(MusicIcon.Play, Modifier.size(21.dp), TextStrong)
+                }
+            }
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(track.title, color = if (active) Highlight else TextStrong,
                 style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(track.artist, color = TextMuted,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(formatTime(track.duration), color = TextMuted, style = MaterialTheme.typography.bodySmall)
+        Text(formatTime(track.duration), color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1)
         endAction?.invoke()
     }
 }

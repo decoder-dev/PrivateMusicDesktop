@@ -1,6 +1,10 @@
 package com.dec.privatemusic.ui
 
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -20,6 +24,7 @@ import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image
 import kotlin.test.Test
 import kotlin.test.assertFalse
+import kotlin.test.assertEquals
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 
@@ -28,9 +33,10 @@ class ScreenshotTest {
     @Test
     fun homeAndFullPlayerRenderToPng() = runBlocking {
         withDemo {
-            renderApp(320, 660, "compact", Offset(150f, 560f))
-            renderApp(390, 844, "mobile", Offset(160f, 744f))
-            renderApp(1280, 840, "desktop", Offset(380f, 804f))
+            renderApp(320, 660, "compact", Offset(72f, 565f))
+            renderApp(390, 844, "mobile", Offset(90f, 749f))
+            renderApp(900, 720, "desktop-narrow", Offset(90f, 675f))
+            renderApp(1280, 840, "desktop", Offset(90f, 795f))
         }
     }
 
@@ -50,16 +56,63 @@ class ScreenshotTest {
                         delay(20)
                     }
                 }
+                // Let the session-generation binding and catalog's local demo request finish.
+                repeat(6) { scene.render(); delay(20) }
                 val home = save(scene.render(), "$layout-home")
                 scene.sendPointerEvent(PointerEventType.Press, miniPlayer, type = PointerType.Touch)
                 scene.sendPointerEvent(PointerEventType.Release, miniPlayer, type = PointerType.Touch)
-                scene.render()
-                val player = save(scene.render(), "$layout-player")
-                assertFalse(home.contentEquals(player), "Mini player did not open the player on $layout")
+                repeat(5) { scene.render(); delay(20) }
+                val afterTap = save(scene.render(), "$layout-after-player-tap")
+                assertFalse(home.contentEquals(afterTap), "Mini player interaction had no rendered effect on $layout")
             }
         } finally {
             viewModel.close()
             session.close()
+        }
+    }
+
+    @Test
+    fun realMiniPlayerOpensAtNarrowAndWideWidths() {
+        val track = demoTracks.first()
+        for (width in listOf(320, 390, 900, 1280)) {
+            var opens = 0
+            ImageComposeScene(width = width, height = 130) {
+                MusicTheme {
+                    MiniPlayer(
+                        PlayerState(status = "paused", track = track, duration = 240.0, position = 42.0),
+                        roomForControls = width >= 820,
+                        onOpen = { opens++ }, onToggle = {}, onNext = {}, onPrevious = {},
+                        onQueue = {}, onVolume = {}, onSeek = {}, onShuffle = {}, onRepeat = {},
+                    )
+                }
+            }.use { scene ->
+                scene.render()
+                scene.sendPointerEvent(PointerEventType.Press, Offset(70f, 30f), type = PointerType.Touch)
+                scene.sendPointerEvent(PointerEventType.Release, Offset(70f, 30f), type = PointerType.Touch)
+                scene.render()
+                assertEquals(1, opens, "Opening the actual mini player at width $width")
+            }
+        }
+    }
+
+    @Test
+    fun fullPlayerAlwaysRendersAtAllTargetSizes() = runBlocking {
+        val api = DemoPlayerApi()
+        api.playTracks(demoTracks, 1)
+        api.seek(42.0)
+        val viewModel = PlayerViewModel(api, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        val catalog = CatalogViewModel(DemoCatalogApi(), CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
+        viewModel.start()
+        catalog.start()
+        try {
+            for ((width, height, layout) in listOf(Triple(320, 660, "compact"), Triple(390, 844, "mobile"), Triple(900, 720, "desktop-narrow"), Triple(1280, 840, "desktop"))) {
+                renderScreen("$layout-player", width, height) {
+                    FullPlayer(viewModel.state.value, viewModel.queue.value, viewModel, catalog, true, {}, {}, {}, {}, {})
+                }
+            }
+        } finally {
+            viewModel.close()
+            catalog.close()
         }
     }
 
@@ -92,6 +145,12 @@ class ScreenshotTest {
             viewModel.setNormalization(true)
             renderScreen("player-history") { QueueHistoryScreen(viewModel, SessionState(), {}) }
             renderScreen("player-audio-settings") { AudioSettingsScreen(viewModel, {}) }
+            viewModel.saveSoundPreset("Мой звук")
+            renderScreen("sound-presets") {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SoundPresetPanel(viewModel, AudioPreferences())
+                }
+            }
         } finally {
             viewModel.close()
         }
@@ -117,7 +176,9 @@ class ScreenshotTest {
     @Test
     fun catalogScreensRenderToPng() {
         renderScreen("profile") {
-            ProfileScreen(SessionState(signed_in = true, profile = Profile(first_name = "Demo", last_name = "Listener")), null, {}, {})
+            ProfileScreen(SessionState(signed_in = true, profile = Profile(first_name = "Demo", last_name = "Listener")), null, {}, {},
+                onOpenLibrary = {}, onOpenHistory = {}, onOpenStatistics = {}, onOpenAudio = {}, onOpenLocalAudio = {},
+                onOpenSmart = {}, onOpenTaste = {})
         }
         catalogScreen("search") { SearchScreen(it) { _, _ -> } }
         catalogScreen("mixes", prepare = { it.start() }) { MixesScreen(it) { } }
@@ -132,8 +193,8 @@ class ScreenshotTest {
         viewModel.close()
     }
 
-    private fun renderScreen(name: String, content: @Composable () -> Unit) {
-        ImageComposeScene(width = 390, height = 844) {
+    private fun renderScreen(name: String, width: Int = 390, height: Int = 844, content: @Composable () -> Unit) {
+        ImageComposeScene(width = width, height = height) {
             MusicTheme {
                 Surface(Modifier.fillMaxSize()) { content() }
             }
