@@ -19,7 +19,7 @@ fn app(vk: &str) -> App {
     );
     app.sign_in(Session {
         access_token: "tok".into(), user_id: Some(7), expires_at: None, api_user_agent: "ua".into(),
-        refresh_cookie: "c".into(), web_user_agent: "w".into(),
+        refresh_cookie: "c".into(), web_user_agent: "w".into(), vkid: None,
     });
     app
 }
@@ -68,7 +68,7 @@ fn local_audio_never_reaches_vk_even_when_native_commands_are_called_directly() 
     }
     let client = VkClient::with_base(&api.base).unwrap();
     let session = Session { access_token: "tok".into(), user_id: Some(7), expires_at: None,
-        api_user_agent: "test".into(), refresh_cookie: String::new(), web_user_agent: "test".into() };
+        api_user_agent: "test".into(), refresh_cookie: String::new(), web_user_agent: "test".into(), vkid: None,};
     assert_eq!(client.recommendations(&session, Some(&local)).unwrap_err(), Error::InvalidRequest);
     assert_eq!(client.shuffled_recommendations(&session, &local).unwrap_err(), Error::InvalidRequest);
     assert!(api.calls.lock().unwrap().is_empty());

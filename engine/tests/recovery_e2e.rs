@@ -47,7 +47,7 @@ fn session() -> Session {
         expires_at: None,
         api_user_agent: "test-agent".into(),
         refresh_cookie: String::new(),
-        web_user_agent: "web".into(),
+        web_user_agent: "web".into(), vkid: None,
     }
 }
 

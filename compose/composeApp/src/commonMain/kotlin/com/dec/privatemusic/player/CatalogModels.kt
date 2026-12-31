@@ -57,6 +57,16 @@ interface CatalogApi {
 }
 
 @Serializable
+data class VkIdRenewal(
+    val client_id: String,
+    val redirect_uri: String,
+    val device_id: String,
+    val refresh_token: String,
+) {
+    override fun toString() = "VkIdRenewal(<redacted>)"
+}
+
+@Serializable
 data class Session(
     val access_token: String,
     val user_id: Long? = null,
@@ -64,7 +74,10 @@ data class Session(
     val api_user_agent: String,
     val refresh_cookie: String,
     val web_user_agent: String,
-)
+    val vkid: VkIdRenewal? = null,
+) {
+    override fun toString() = "Session(user_id=$user_id, expires_at=$expires_at, credentials=<redacted>)"
+}
 
 @Serializable
 data class Profile(

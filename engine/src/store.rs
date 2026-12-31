@@ -222,7 +222,7 @@ mod tests {
             expires_at: Some(1_900_000_000),
             api_user_agent: "ua".into(),
             refresh_cookie: "remixsid=abc".into(),
-            web_user_agent: "web".into(),
+            web_user_agent: "web".into(), vkid: None,
         }
     }
 

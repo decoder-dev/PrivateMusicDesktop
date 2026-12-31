@@ -18,7 +18,7 @@ fn app(vk: &str) -> App {
     );
     app.sign_in(Session {
         access_token: "tok".into(), user_id: Some(7), expires_at: None, api_user_agent: "ua".into(),
-        refresh_cookie: "c".into(), web_user_agent: "w".into(),
+        refresh_cookie: "c".into(), web_user_agent: "w".into(), vkid: None,
     });
     app
 }
@@ -74,7 +74,7 @@ fn a_track_vk_gives_no_stream_for_is_unavailable_not_a_protocol_error() {
     let client = VkClient::with_base(&api.base).unwrap();
     let session = Session {
         access_token: "tok".into(), user_id: Some(7), expires_at: None, api_user_agent: "ua".into(),
-        refresh_cookie: "c".into(), web_user_agent: "w".into(),
+        refresh_cookie: "c".into(), web_user_agent: "w".into(), vkid: None,
     };
     let track = Track {
         track_id: 1, owner_id: -5, title: "T".into(), artist: "A".into(), album_title: None, duration: 200,

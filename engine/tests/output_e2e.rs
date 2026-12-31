@@ -39,7 +39,7 @@ fn switching_output_reopens_the_device_and_keeps_the_place() {
     );
     controller.set_session(Some(Session {
         access_token: "x".repeat(20), user_id: Some(7), expires_at: None, api_user_agent: "ua".into(),
-        refresh_cookie: String::new(), web_user_agent: "w".into(),
+        refresh_cookie: String::new(), web_user_agent: "w".into(), vkid: None,
     }));
     let track = Track {
         track_id: 1, owner_id: 7, title: "T".into(), artist: "A".into(), album_title: None, duration: 12,

@@ -235,7 +235,7 @@ fn decode(body: &Value, cookies: String, web_user_agent: &str, now: i64) -> Resu
         expires_at,
         api_user_agent: API_USER_AGENT.to_string(),
         refresh_cookie: cookies,
-        web_user_agent: web_user_agent.to_string(),
+        web_user_agent: web_user_agent.to_string(), vkid: None,
     })
 }
 

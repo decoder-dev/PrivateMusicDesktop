@@ -3,6 +3,11 @@ package com.dec.privatemusic.desktop
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -19,11 +24,14 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.dec.privatemusic.player.*
 import com.dec.privatemusic.ui.PrivateMusicApp
+import com.dec.privatemusic.ui.SessionLoginDialog
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -102,6 +110,77 @@ private fun FrameWindowScope.DesktopPlayer(api: PlayerApi, player: PlayerViewMod
     val isMac = remember { System.getProperty("os.name").startsWith("mac", ignoreCase = true) }
     MenuBar { DesktopPlaybackMenu({ shown }, isMac, ::dispatch) }
 
+    var loginJob by remember { mutableStateOf<Job?>(null) }
+    var loginMessage by remember { mutableStateOf<String?>(null) }
+    var loginBusy by remember { mutableStateOf(false) }
+    var savingLogin by remember { mutableStateOf(false) }
+    var showConfiguration by remember { mutableStateOf(false) }
+    var importSession by remember { mutableStateOf(false) }
+
+    fun requestLogin() {
+        if (loginJob != null || loginBusy) return
+        val config = VkIdDesktopConfig.fromEnvironment()
+        if (config == null) {
+            showConfiguration = true
+            return
+        }
+        loginMessage = "Завершите вход в браузере VK ID. Код и пароль вводятся только на странице VK."
+        loginBusy = true
+        loginJob = scope.launch {
+            try {
+                val authenticated = signInWithVkId(config)
+                savingLogin = true
+                loginMessage = "Сохраняем вход…"
+                withContext(Dispatchers.IO) { platformSignIn(authenticated) }
+                session.refresh()
+                loginMessage = null
+            } catch (_: TimeoutCancellationException) {
+                loginMessage = "Время ожидания VK ID истекло. Попробуйте войти снова."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (problem: VkIdLoginProblem) {
+                loginMessage = problem.message ?: "Не удалось войти через VK ID."
+            } catch (_: Exception) {
+                loginMessage = "Не удалось завершить вход. Проверьте сеть и настройки VK ID."
+            } finally {
+                savingLogin = false
+                loginBusy = false
+                loginJob = null
+            }
+        }
+    }
+
+    if (showConfiguration) AlertDialog(
+        onDismissRequest = { showConfiguration = false },
+        title = { Text("Настройка входа VK ID") },
+        text = { Text("В этой сборке не настроено собственное приложение VK ID. Разработчику нужно указать зарегистрированный App ID и разрешённый адрес возврата. Локальная музыка доступна без аккаунта.") },
+        confirmButton = { Button({ showConfiguration = false }) { Text("Понятно") } },
+        dismissButton = { TextButton({ showConfiguration = false; importSession = true }) { Text("Импорт сессии") } },
+    )
+    if (importSession) SessionLoginDialog({ importSession = false }, session::refresh)
+    loginMessage?.let { message ->
+        fun dismiss() {
+            if (savingLogin) return
+            loginJob?.cancel()
+            loginMessage = null
+        }
+        AlertDialog(
+            onDismissRequest = ::dismiss,
+            title = { Text("Войти через VK ID") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(message)
+                if (loginBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            } },
+            confirmButton = {
+                if (loginBusy) TextButton(::dismiss, enabled = !savingLogin) { Text("Отмена") }
+                else Button({ loginMessage = null; requestLogin() }) { Text("Повторить") }
+            },
+            dismissButton = {
+                if (!loginBusy) TextButton(::dismiss) { Text("Закрыть") }
+            },
+        )
+    }
+
     var signingOut by remember { mutableStateOf(false) }
     var logoutError by remember { mutableStateOf(false) }
     if (logoutError) AlertDialog(
@@ -112,7 +191,7 @@ private fun FrameWindowScope.DesktopPlayer(api: PlayerApi, player: PlayerViewMod
     PrivateMusicApp(
         viewModel = player,
         sessionViewModel = session,
-        onLogin = null, // The common profile screen owns the manual login flow.
+        onLogin = ::requestLogin,
         onImportLocalAudio = { finished ->
             scope.launch {
                 val result = try {

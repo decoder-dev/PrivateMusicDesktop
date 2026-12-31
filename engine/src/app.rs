@@ -568,7 +568,12 @@ impl Core {
                 *cooldown = None;
             }
         }
-        match exchange_at(&self.token_url, &stale.refresh_cookie, &stale.web_user_agent, now_unix()) {
+        let renewal = if stale.vkid.is_some() {
+            crate::vk::vkid::renew(stale, now_unix())
+        } else {
+            exchange_at(&self.token_url, &stale.refresh_cookie, &stale.web_user_agent, now_unix())
+        };
+        match renewal {
             Ok(mut fresh) => {
                 let generation = Self::lock(&self.generation);
                 if *generation != started || self.controller.session().is_none() {

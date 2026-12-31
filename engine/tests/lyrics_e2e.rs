@@ -35,7 +35,7 @@ fn app_with_genius(vk: &str, lrclib: &str, genius: &str) -> App {
     );
     app.sign_in(Session {
         access_token: "tok".into(), user_id: Some(7), expires_at: None, api_user_agent: "ua".into(),
-        refresh_cookie: "c".into(), web_user_agent: "w".into(),
+        refresh_cookie: "c".into(), web_user_agent: "w".into(), vkid: None,
     });
     app
 }
