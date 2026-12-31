@@ -1,13 +1,21 @@
 package com.dec.privatemusic.player
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -18,7 +26,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 
@@ -46,6 +55,8 @@ class RustPlayerApi(
     })
 
     override suspend fun toggle() = unitCommand(buildJsonObject { put("command", "toggle") })
+    internal fun pausePlayback() = unitCommand(buildJsonObject { put("command", "pause") })
+    internal fun resumePlayback() = unitCommand(buildJsonObject { put("command", "resume") })
     override suspend fun next() = unitCommand(buildJsonObject { put("command", "next") })
     override suspend fun previous() = unitCommand(buildJsonObject { put("command", "previous") })
     override suspend fun seek(seconds: Double) = unitCommand(buildJsonObject {
@@ -90,8 +101,19 @@ class RustPlayerApi(
     }
 
     private fun command(command: JsonObject): JsonElement {
-        val response = json.parseToJsonElement(transport.command(command.toString()))
-        (response as? JsonObject)?.get("error")?.jsonPrimitive?.content?.let { throw PlayerException(it) }
+        if (closed.value) throw PlayerException("Engine is closed", "closed")
+        val raw = transport.command(command.toString())
+        if (closed.value) throw PlayerException("Engine is closed", "closed")
+        val response = json.parseToJsonElement(raw)
+        if (response is JsonObject && "error" in response) {
+            fun field(key: String) = response[key] as? JsonPrimitive
+            throw PlayerException(
+                field("error")?.contentOrNull ?: "Invalid native response",
+                field("kind")?.contentOrNull,
+                field("retry_after_seconds")?.longOrNull,
+                field("vk_code")?.longOrNull,
+            )
+        }
         return response
     }
 
@@ -210,6 +232,24 @@ class RustPlayerApi(
         put("path", path)
         put("name", displayName)
     })
+    override fun editLocalAudioMetadata(trackId: String, labels: LocalAudioLabels): OfflineTrack {
+        if (!isLocalTrackKey(trackId)) throw PlayerException("Можно изменить только локальный трек.", "invalid")
+        labels.validationError()?.let { throw PlayerException(it, "invalid") }
+        val clean = labels.trimmed()
+        return decode<OfflineTrack>(buildJsonObject {
+            put("command", "edit_local_audio_metadata")
+            put("track_id", trackId)
+            put("title", clean.title)
+            put("artist", clean.artist)
+            put("album", clean.album.ifEmpty { null })
+        }).also {
+            if (it.track.key != trackId) throw PlayerException("Ответ не соответствует выбранному треку.", "format")
+        }
+    }
+    override fun downloadDetails(trackId: String): DownloadDetails? = decode(buildJsonObject {
+        put("command", "download_details")
+        put("track_id", trackId)
+    })
     override fun download(track: Track): OfflineTrack = decode(buildJsonObject { put("command", "download"); put("track", json.encodeToJsonElement(track)) })
     override fun removeDownload(trackId: String): Boolean = decode(buildJsonObject { put("command", "remove_download"); put("track_id", trackId) })
     override fun lyrics(track: Track): Lyrics? = decode(buildJsonObject { put("command", "lyrics"); put("track", json.encodeToJsonElement(track)) })
@@ -249,6 +289,13 @@ class RustPlayerApi(
         put("on", on)
     })
     override fun audioPreferences(): AudioPreferences = decode(buildJsonObject { put("command", "audio_preferences") })
+    override fun soundPresets(): List<SoundPreset> = decode(buildJsonObject { put("command", "sound_presets") })
+    override fun saveSoundPreset(name: String) = unitCommand(buildJsonObject { put("command", "save_sound_preset"); put("name", name) })
+    override fun applySoundPreset(id: Long) = unitCommand(buildJsonObject { put("command", "apply_sound_preset"); put("id", id) })
+    override fun renameSoundPreset(id: Long, name: String) = unitCommand(buildJsonObject { put("command", "rename_sound_preset"); put("id", id); put("name", name) })
+    override fun deleteSoundPreset(id: Long) = unitCommand(buildJsonObject { put("command", "delete_sound_preset"); put("id", id) })
+    override fun exportSoundPreset(id: Long): String = decode(buildJsonObject { put("command", "export_sound_preset"); put("id", id) })
+    override fun importSoundPreset(document: String) = unitCommand(buildJsonObject { put("command", "import_sound_preset"); put("document", document) })
     override fun setTransitions(prefetch: Boolean, gapless: Boolean, crossfadeSeconds: Double) = unitCommand(buildJsonObject {
         put("command", "set_transitions")
         put("prefetch", prefetch)
@@ -271,26 +318,49 @@ class RustPlayerApi(
     override fun outputDevices(): List<String> = decode(buildJsonObject { put("command", "output_devices") })
     override fun setOutputDevice(name: String?) = unitCommand(buildJsonObject { put("command", "set_output_device"); put("name", name) })
 
+    private val closed = MutableStateFlow(false)
     private val eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val eventStream = MutableSharedFlow<String>(extraBufferCapacity = 64)
-    private val eventJob by lazy {
-        eventScope.launch {
-            while (isActive) {
-                val raw = transport.poll()
-                if (raw != null) eventStream.emit(raw) else delay(25)
+    // Register the first collector before polling. The Android service and UI see the same
+    // stream; when neither is listening there is no busy poll or new-event loss in Kotlin.
+    private val eventStream = flow {
+        var backoff = 25L
+        while (currentCoroutineContext().isActive && !closed.value) {
+            val item = try {
+                transport.poll().also { backoff = 25L }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(1_000L)
+                continue
             }
+            if (item == null) delay(25) else emit(item)
         }
-    }
+    }.buffer(0).shareIn(eventScope, SharingStarted.WhileSubscribed(), replay = 0)
 
-    override fun events(): Flow<String> {
-        eventJob // Start one native polling loop shared by every UI and media-session collector.
-        return eventStream.asSharedFlow()
-    }
+    override fun events(): Flow<String> = channelFlow {
+        if (closed.value) return@channelFlow
+        // A shared flow never completes on its own. Wake waiting service/UI collectors
+        // when close() cancels the native poller, including when it has no pending event.
+        val relay = launch(start = CoroutineStart.UNDISPATCHED) { eventStream.collect { send(it) } }
+        try {
+            closed.first { it }
+        } finally {
+            relay.cancel()
+        }
+    }.buffer(0)
 
     override fun close() {
-        eventScope.cancel()
-        transport.free()
+        if (closed.compareAndSet(false, true)) {
+            eventScope.cancel()
+            transport.free()
+        }
     }
 }
 
-class PlayerException(message: String) : IllegalStateException(message)
+class PlayerException(
+    message: String,
+    val kind: String? = null,
+    val retryAfterSeconds: Long? = null,
+    val vkCode: Long? = null,
+) : IllegalStateException(message)

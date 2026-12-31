@@ -42,6 +42,13 @@ class SeekGate(
         dragging = false
     }
 
+    /** A completion without a live preview (for instance after a track switch) is not a seek. */
+    fun commitPreviewed(value: Double): Boolean {
+        if (!dragging || pendingValue != null || !value.isFinite()) return false
+        commit(value)
+        return true
+    }
+
     fun commit(value: Double) {
         val mine = ++generation
         timer?.cancel()

@@ -146,7 +146,7 @@ internal fun AudioSettingsScreen(
                 AudioSwitch("Сжатие динамического диапазона", "Делает громкие фрагменты тише.", preferences.processing.compression) { value ->
                     viewModel.updateAudioProcessing { it.copy(compression = value) }
                 }
-                AudioSwitch("Расширение стерео", "Расширяет стереокартину в наушниках.", preferences.processing.spatial) { value ->
+                AudioSwitch("Расширение стерео", "Расширяет стереокартину на стереовыходе. На моно не действует.", preferences.processing.spatial) { value ->
                     viewModel.updateAudioProcessing { it.copy(spatial = value) }
                 }
                 ProcessingSlider("Ширина стерео", preferences.processing.spatialIntensity, 0f..1f,
@@ -155,6 +155,7 @@ internal fun AudioSettingsScreen(
                     viewModel.updateAudioProcessing { it.copy(spatialIntensity = width) }
                 }
             }
+            SoundPresetPanel(viewModel, preferences)
             Column(
                 Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(14.dp)).padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use keyring_core as keyring;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -26,10 +28,7 @@ impl KeyringStore {
 
     fn mark_logout(&self) -> Result<()> {
         if let Some(path) = &self.logout_marker {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| Error::Transport(e.to_string()))?;
-            }
-            std::fs::write(path, b"signed-out").map_err(|e| Error::Transport(e.to_string()))?;
+            super::disk::write_atomic(path, b"signed-out").map_err(|e| Error::Transport(e.to_string()))?;
         }
         Ok(())
     }
@@ -67,8 +66,23 @@ impl Slots for KeyringStore {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn keyring_entry(service: &str, name: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(service, name).map_err(secret_error)
+}
+
+#[cfg(target_os = "linux")]
+fn keyring_entry(service: &str, name: &str) -> Result<keyring::Entry> {
+    use std::{collections::HashMap, sync::Arc};
+
+    // Match the exact service/username/target attributes written by keyring 3.
+    // Avoid a global credential-store switch and never fall back to plaintext.
+    let store: Arc<keyring::CredentialStore> = dbus_secret_service_keyring_store::Store::new_with_configuration(
+        &HashMap::from([("connect-timeout", "5")]),
+    )
+    .map_err(secret_error)?;
+    let modifiers = HashMap::from([("target", "default")]);
+    keyring::Entry::new_in_store_with_modifiers(&store, service, name, &modifiers).map_err(secret_error)
 }
 
 /// Отдельные учетные данные, которые никогда не смешиваются с учетной записью VK и не записываются на
@@ -260,7 +274,7 @@ fn clear_text(slots: &impl Slots) -> Result<()> {
 impl SecretStore for KeyringStore {
     fn load(&self) -> Result<Option<Session>> {
         if let Some(path) = &self.logout_marker {
-            match std::fs::metadata(path) {
+            match std::fs::symlink_metadata(path) {
                 Ok(_) => return Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::Transport(e.to_string())),
@@ -274,7 +288,7 @@ impl SecretStore for KeyringStore {
         save_text(self, &json)?;
         if let Some(path) = &self.logout_marker {
             match std::fs::remove_file(path) {
-                Ok(()) => {}
+                Ok(()) => super::disk::sync_directory(path),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::Transport(e.to_string())),
             }
@@ -393,12 +407,18 @@ mod tests {
 
     #[test]
     fn explicit_login_and_logout_markers_contain_no_credentials_and_block_restore() {
-        let path = std::env::temp_dir().join(format!("pm-session-marker-{}", std::process::id()));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session.signed-out");
         let store = KeyringStore::new("pm-test-guard").with_logout_marker(path.clone());
         store.begin_login().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"signed-out");
         assert!(store.load().unwrap().is_none());
-        std::fs::remove_file(path).unwrap();
+        store.begin_login().unwrap(); // replacing the non-secret marker is idempotent
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     /// Настоящий диспетчер учетных данных, именно он и отказывался от длительных сессий.

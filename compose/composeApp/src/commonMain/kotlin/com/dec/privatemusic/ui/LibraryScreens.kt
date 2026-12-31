@@ -33,43 +33,37 @@ private enum class LibraryTab(val label: String) {
     Playlists("Плейлисты"), Albums("Альбомы"), Artists("Исполнители"), Friends("Друзья"),
 }
 
-internal class CatalogList<T> {
-    var items by mutableStateOf<List<T>>(emptyList())
-        private set
-    var next by mutableStateOf<Int?>(0)
-        private set
-    var loading by mutableStateOf(false)
-        private set
-    var error by mutableStateOf<String?>(null)
-        private set
+internal class CatalogList<T>(private val identity: (T) -> Any? = { it }) {
+    private var snapshot by mutableStateOf(CatalogPageState<T>())
+    val items get() = snapshot.items
+    val next get() = snapshot.nextOffset
+    val initialized get() = snapshot.initialized
+    val loading get() = snapshot.loading
+    val error get() = snapshot.error
 
     suspend fun load(fetch: (Int) -> CatalogPage<T>) {
-        val offset = next ?: return
-        if (loading) return
-        loading = true
-        error = null
+        val current = snapshot
+        val offset = current.nextOffset ?: return
+        if (current.loading) return
+        snapshot = current.copy(loading = true, error = null)
         try {
             val page = withContext(Dispatchers.Default) { fetch(offset) }
-            items += page.items
-            next = page.next_offset?.takeIf { it > offset && page.items.isNotEmpty() }
+            snapshot = current.append(page, offset, identity)
         } catch (failure: CancellationException) {
+            snapshot = current
             throw failure
         } catch (failure: Exception) {
-            error = failure.message ?: "Не удалось получить данные."
-        } finally {
-            loading = false
+            snapshot = current.failed(failure)
         }
     }
 }
 
 @Composable
-private fun <T> rememberCatalogList(key: Any?, load: (Int) -> CatalogPage<T>): CatalogList<T> {
-    val state = remember(key) { CatalogList<T>() }
+private fun <T> rememberCatalogList(key: Any?, identity: (T) -> Any?, load: (Int) -> CatalogPage<T>): CatalogList<T> {
+    val state = remember(key) { CatalogList(identity) }
     LaunchedEffect(state) { state.load(load) }
     return state
 }
-
-private fun TrackPage.catalogPage() = CatalogPage(items, total, next_offset)
 
 private fun <T> LazyListScope.loadFooter(page: CatalogList<T>, load: () -> Unit) {
     if (page.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
@@ -109,17 +103,17 @@ private fun LibraryOverview(api: CatalogApi, ownerId: Long?, onSelect: (LibraryS
         revision++
         onSelect(LibrarySelection.Play(created))
     }) { title, description, hidden -> api.createPlaylist(title, description, hidden) }
-    val playlists = if (tab == LibraryTab.Playlists) rememberCatalogList(revision) { api.playlists(it) } else null
+    val playlists = if (tab == LibraryTab.Playlists) rememberCatalogList(revision, Playlist::key) { api.playlists(it) } else null
     val albumSource: (Int) -> CatalogPage<Album> = { offset ->
         if (submitted.isEmpty()) api.followedAlbums(offset) else api.searchAlbums(submitted, offset)
     }
-    val albums = if (tab == LibraryTab.Albums) rememberCatalogList(submitted, albumSource) else null
+    val albums = if (tab == LibraryTab.Albums) rememberCatalogList(submitted, { it.owner_id to it.album_id }, albumSource) else null
     val artistSource: (Int) -> CatalogPage<Artist> = { offset ->
         val results = if (submitted.isEmpty()) emptyList() else api.searchArtists(submitted, offset)
         CatalogPage(results, next_offset = (offset + results.size).takeIf { results.size == 50 })
     }
-    val artists = if (tab == LibraryTab.Artists) rememberCatalogList(submitted, artistSource) else null
-    val friends = if (tab == LibraryTab.Friends) rememberCatalogList(api) { api.friends(it) } else null
+    val artists = if (tab == LibraryTab.Artists) rememberCatalogList(submitted, Artist::id, artistSource) else null
+    val friends = if (tab == LibraryTab.Friends) rememberCatalogList(api, Profile::id) { api.friends(it) } else null
 
     CatalogColumn("Медиатека", onBack = onBack) {
         item {
@@ -197,7 +191,8 @@ private fun PlaylistDetails(api: CatalogApi, selection: LibrarySelection.Play, o
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val source: (Int) -> CatalogPage<Track> = { api.playlistTracks(playlist, it).catalogPage() }
-    val tracks = rememberCatalogList(playlist.key to revision, source)
+    val tracks = rememberCatalogList(playlist.key to revision, Track::key, source)
+    val controls = remember(tracks) { CollectionControls(tracks) }
     fun action(run: () -> Unit, done: () -> Unit = { revision++ }) {
         scope.launch {
             error = catalogAction(run) { done() }
@@ -224,8 +219,8 @@ private fun PlaylistDetails(api: CatalogApi, selection: LibrarySelection.Play, o
                 TextButton({ remove = { action({ api.deletePlaylist(playlist) }, onBack) } }) { Text("Удалить плейлист") }
             }
         }
-        trackRows(tracks, player, api, if (selection.editable) { track -> action({ api.removeFromPlaylist(playlist, track) }) } else null)
-        loadFooter(tracks) { scope.launch { tracks.load(source) } }
+        collectionTrackRows(controls, player, api, scope, loadOne = { tracks.load(source) },
+            remove = if (selection.editable) { track -> action({ api.removeFromPlaylist(playlist, track) }) } else null)
     }
 }
 
@@ -235,7 +230,8 @@ private fun AlbumDetails(api: CatalogApi, album: Album, onBack: () -> Unit, play
     var loadedAlbum by remember(album) { mutableStateOf(album) }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
-    val tracks = remember(album) { CatalogList<Track>() }
+    val tracks = remember(album) { CatalogList(Track::key) }
+    val controls = remember(tracks) { CollectionControls(tracks) }
     suspend fun loadPage() {
         val offset = tracks.next ?: return
         // The engine may return the complete access locator on the first page.
@@ -268,8 +264,7 @@ private fun AlbumDetails(api: CatalogApi, album: Album, onBack: () -> Unit, play
                 }
             }) { Text(if (loadedAlbum.is_followed) "Убрать из медиатеки" else "Сохранить альбом") }
         }
-        trackRows(tracks, player, api)
-        loadFooter(tracks) { scope.launch { loadPage() } }
+        collectionTrackRows(controls, player, api, scope, loadOne = { loadPage() })
     }
 }
 
@@ -278,8 +273,8 @@ private fun ArtistDetails(api: CatalogApi, artist: Artist, onBack: () -> Unit, o
     val scope = rememberCoroutineScope()
     val trackSource: (Int) -> CatalogPage<Track> = { api.artistTracks(artist.id, it).catalogPage() }
     val albumSource: (Int) -> CatalogPage<Album> = { api.artistAlbums(artist.id, it).albums }
-    val tracks = rememberCatalogList(artist, trackSource)
-    val albums = rememberCatalogList(artist, albumSource)
+    val tracks = rememberCatalogList(artist, Track::key, trackSource)
+    val albums = rememberCatalogList(artist, { it.owner_id to it.album_id }, albumSource)
     CatalogColumn(artist.name, onBack = onBack) {
         item { Text("Треки", style = MaterialTheme.typography.titleLarge) }
         trackRows(tracks, player, api)
@@ -300,8 +295,8 @@ private fun FriendDetails(api: CatalogApi, friend: Profile, onBack: () -> Unit, 
     val scope = rememberCoroutineScope()
     val musicSource: (Int) -> CatalogPage<Track> = { api.friendTracks(id, it).catalogPage() }
     val playlistSource: (Int) -> CatalogPage<Playlist> = { api.friendPlaylists(id, it) }
-    val tracks = rememberCatalogList(friend, musicSource)
-    val playlists = rememberCatalogList(friend, playlistSource)
+    val tracks = rememberCatalogList(friend, Track::key, musicSource)
+    val playlists = rememberCatalogList(friend, Playlist::key, playlistSource)
     CatalogColumn("${friend.first_name} ${friend.last_name}".trim(), onBack = onBack) {
         item { Text("Треки", style = MaterialTheme.typography.titleLarge) }
         trackRows(tracks, player, api)
@@ -329,11 +324,104 @@ internal fun CollectionRow(title: String, detail: String, artwork: String?, key:
     }
 }
 
+private class CollectionControls(val page: CatalogList<Track>) {
+    var query by mutableStateOf("")
+    var sort by mutableStateOf(CollectionTrackSort.Original)
+    var selecting by mutableStateOf(false)
+    var selected by mutableStateOf(emptySet<String>())
+    val visible by derivedStateOf { visibleCollectionTracks(page.items, query, sort) }
+    val chosen by derivedStateOf { selectedCollectionTracks(visible, selected) }
+
+    fun stopSelection() { selecting = false; selected = emptySet() }
+    fun toggle(track: Track) {
+        selected = if (track.key in selected) selected - track.key else selected + track.key
+    }
+}
+
+private fun LazyListScope.collectionTrackRows(
+    controls: CollectionControls, player: PlayerViewModel, api: CatalogApi, scope: kotlinx.coroutines.CoroutineScope,
+    loadOne: suspend () -> Unit, remove: ((Track) -> Unit)? = null,
+) {
+    val page = controls.page
+    item {
+        var sortMenu by remember(controls) { mutableStateOf(false) }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            OutlinedTextField(controls.query, { controls.query = it; controls.stopSelection() },
+                Modifier.fillMaxWidth(), singleLine = true, label = { Text("Поиск по трекам") })
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box {
+                    TextButton({ sortMenu = true }) { Text(controls.sort.label) }
+                    DropdownMenu(sortMenu, { sortMenu = false }) {
+                        CollectionTrackSort.entries.forEach { sort ->
+                            DropdownMenuItem(text = { Text(sort.label) }, onClick = {
+                                controls.sort = sort; controls.stopSelection(); sortMenu = false
+                            })
+                        }
+                    }
+                }
+                if (controls.selecting) {
+                    TextButton({ player.play(controls.chosen, 0); controls.stopSelection() }, enabled = controls.chosen.isNotEmpty()) {
+                        Text("Играть выбранные (${controls.chosen.size})")
+                    }
+                    TextButton(controls::stopSelection) { Text("Отмена") }
+                } else {
+                    TextButton({ controls.selecting = true }, enabled = controls.visible.isNotEmpty()) { Text("Выбрать треки") }
+                }
+            }
+            if (page.next != null && page.initialized) {
+                Text("Поиск и сортировка только по загруженным трекам: ${page.items.size}.",
+                    style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                TextButton(enabled = !page.loading, onClick = {
+                    scope.launch {
+                        // Bounded per explicit tap. A bad cursor, request failure or disposal stops the scan.
+                        repeat(100) {
+                            if (page.loading || page.next == null) return@launch
+                            loadOne()
+                            if (page.error != null) return@launch
+                        }
+                    }
+                }) { Text("Загрузить для поиска по всему списку") }
+            }
+        }
+    }
+    val visible = controls.visible
+    if (page.initialized && page.items.isNotEmpty() && visible.isEmpty()) item {
+        Text(if (page.next == null) "Треки не найдены" else "В загруженной части совпадений нет", color = TextMuted)
+    }
+    emptyCollection(page, "Треков пока нет")
+    itemsIndexed(visible, key = { _, track -> track.key }) { index, track ->
+        val scope = rememberCoroutineScope()
+        var error by remember(track.key) { mutableStateOf<String?>(null) }
+        Column {
+            TrackRow(track, controls.selecting && track.key in controls.selected, {
+                if (controls.selecting) controls.toggle(track) else player.play(visible, index)
+            }) {
+                if (controls.selecting) {
+                    Checkbox(track.key in controls.selected, onCheckedChange = { controls.toggle(track) })
+                } else {
+                    TrackActions(track, player::playNext, player::playLast,
+                        if (remove == null) "Скачать трек" else "Убрать из плейлиста") {
+                        if (remove != null) remove(track)
+                        else scope.launch { error = catalogAction({ api.download(track) }) }
+                    }
+                }
+            }
+            error?.let { ErrorNotice(it) }
+        }
+    }
+    if (page.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+    page.error?.let { message -> item { ErrorNotice(message) } }
+    if (!page.loading && page.next != null) item {
+        // The footer disappears during its own load. Keep the job in the screen scope, not the item.
+        TextButton({ scope.launch { loadOne() } }) { Text(if (page.error == null) "Загрузить ещё" else "Повторить") }
+    }
+}
+
 private fun LazyListScope.trackRows(
     page: CatalogList<Track>, player: PlayerViewModel, api: CatalogApi, remove: ((Track) -> Unit)? = null,
 ) {
     emptyCollection(page, "Треков пока нет")
-    itemsIndexed(page.items) { index, track ->
+    itemsIndexed(page.items, key = { _, track -> track.key }) { index, track ->
         val scope = rememberCoroutineScope()
         var error by remember(track.key) { mutableStateOf<String?>(null) }
         Column {
@@ -394,16 +482,17 @@ private fun AddTrackToPlaylist(api: CatalogApi, playlist: Playlist, onDismiss: (
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val results = rememberCatalogList(search) {
-        if (search.isEmpty()) CatalogPage() else api.search(search, count = 30).catalogPage()
+    val source: (Int) -> CatalogPage<Track> = { offset ->
+        if (search.isEmpty()) CatalogPage() else api.search(search, offset, 30).catalogPage()
     }
+    val results = rememberCatalogList(search, Track::key, source)
     AlertDialog(onDismissRequest = { if (!busy) onDismiss() }, title = { Text("Добавить трек") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             CollectionSearch("Название или исполнитель", query, { query = it }, { search = query.trim() })
-            if (results.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            (error ?: results.error)?.let { ErrorNotice(it) }
+            error?.let { ErrorNotice(it) }
             androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 310.dp)) {
-                items(results.items) { track ->
+                emptyCollection(results, if (search.isEmpty()) "Введите название или исполнителя" else "Треки не найдены")
+                items(results.items, key = Track::key) { track ->
                     TextButton(enabled = !busy, onClick = {
                         busy = true
                         scope.launch {
@@ -415,6 +504,7 @@ private fun AddTrackToPlaylist(api: CatalogApi, playlist: Playlist, onDismiss: (
                         }
                     }) { Text("${track.artist} — ${track.title}", maxLines = 2, overflow = TextOverflow.Ellipsis) }
                 }
+                loadFooter(results) { scope.launch { results.load(source) } }
             }
         }
     }, confirmButton = { TextButton(onDismiss, enabled = !busy) { Text("Закрыть") } })

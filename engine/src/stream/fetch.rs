@@ -77,6 +77,39 @@ pub(crate) fn kind_for_name(name: &str) -> Option<ElementaryKind> {
     }
 }
 
+/// Open a file in app-owned storage without following a replaced leaf symlink. Verify the
+/// actual handle before reading; a separate metadata check before File::open has a race.
+pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A replaced FIFO must not hang the fetch thread while we determine its type.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "offline item is a reparse point"));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "offline item is not a regular file"));
+    }
+    Ok(file)
+}
+
 /// Воспроизводит загруженный файл: тот же буфер, нет сети.
 fn run_offline(name: &str, config: &FetchConfig, buffer: &SharedBuffer) -> Result<()> {
     let dir = config.offline_dir.as_ref().ok_or(Error::InvalidRequest)?;
@@ -84,7 +117,7 @@ fn run_offline(name: &str, config: &FetchConfig, buffer: &SharedBuffer) -> Resul
         return Err(Error::InvalidRequest);
     }
     let kind = kind_for_name(name).ok_or(Error::InvalidRequest)?;
-    let mut file = std::fs::File::open(dir.join(name)).map_err(|e| Error::Stream(format!("downloaded file: {e}")))?;
+    let mut file = open_regular_file(&dir.join(name)).map_err(|e| Error::Stream(format!("downloaded file: {e}")))?;
     // MP4 may keep its index at the end. Publish its type only once seeking
     // from the end is possible, without changing progressive network playback.
     if kind != ElementaryKind::LocalFile { buffer.set_kind(kind); }
@@ -838,6 +871,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn offline_playback_reads_regular_files_but_rejects_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = FetchConfig::new("local-test");
+        config.offline_dir = Some(dir.path().into());
+        let buffer = SharedBuffer::new(1024);
+        std::fs::write(dir.path().join("item.wav"), [0u8; 12]).unwrap();
+        run_offline("item.wav", &config, &buffer).unwrap();
+        assert_eq!(buffer.len(), 12);
+        std::fs::create_dir(dir.path().join("directory.wav")).unwrap();
+        assert!(run_offline("directory.wav", &config, &SharedBuffer::new(1024)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_playback_rejects_a_leaf_swapped_for_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("item.wav"), [1u8; 12]).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("item.wav"), dir.path().join("item.wav")).unwrap();
+        let mut config = FetchConfig::new("local-test");
+        config.offline_dir = Some(dir.path().into());
+        let buffer = SharedBuffer::new(1024);
+        assert!(run_offline("item.wav", &config, &buffer).is_err());
+        assert_eq!(buffer.len(), 0, "no target bytes may enter the playback buffer");
+    }
 
     #[test]
     fn playlist_sniffing() {

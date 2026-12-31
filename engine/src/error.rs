@@ -51,7 +51,9 @@ impl std::error::Error for Error {}
 
 impl From<reqwest::Error> for Error {
     fn from(err: reqwest::Error) -> Self {
-        if err.is_timeout() {
+        if err.is_builder() {
+            Error::InvalidRequest
+        } else if err.is_timeout() {
             Error::Timeout
         } else if err.is_connect() {
             Error::Offline
@@ -66,6 +68,35 @@ impl From<reqwest::Error> for Error {
 }
 
 impl Error {
+    /// Never expose arbitrary server text: `error_msg` can echo request parameters,
+    /// URLs with tokens, captcha SIDs, or other credentials. Keep the numeric code
+    /// and a fixed human-readable diagnostic (the access-denied hint is required
+    /// by the existing album error classifier).
+    pub(crate) fn from_vk(code: i64, untrusted_message: Option<&str>) -> Self {
+        if code == 5 {
+            return Self::Unauthorized;
+        }
+        let denied = untrusted_message.is_some_and(|message| {
+            let lower = message.to_lowercase();
+            ["access denied", "access to users audio", "permission to perform this action"]
+                .iter().any(|phrase| lower.contains(phrase))
+        });
+        let message = match code {
+            3 => "Unknown method passed",
+            6 => "Too many requests per second",
+            7 | 15 | 201 | 203 | 204 => "Access denied",
+            9 => "Flood control",
+            10 => "Internal server error",
+            14 => "Manual verification is required in VK",
+            17 => "Validation required",
+            28 => "Application authorization required",
+            100 => "Invalid or missing request parameter",
+            _ if denied => "Access denied",
+            _ => "Request rejected by VK",
+        };
+        Self::Vk { code, message: message.into() }
+    }
+
     /// Стабильная машиночитаемая категория для UI.
     pub fn kind(&self) -> &'static str {
         match self {

@@ -50,6 +50,18 @@ fn long_retry_after_is_shared_by_client_clones_without_early_requests() {
 }
 
 #[test]
+fn nested_rate_limit_defers_other_calls_without_replaying_partial_execute() {
+    let api = FakeApi::start_with_headers(|_, _, _| (200,
+        r#"{"response":{"audios":[]},"execute_errors":[{"error_code":6}]}"#.into(),
+        vec![("Retry-After", "120".into())]));
+    let client = VkClient::with_base(&api.base).unwrap();
+    assert!(matches!(client.call(&session("fixture"), "execute.getPlaylist", &[]), Err(Error::Vk {code:6,..})));
+    assert!(matches!(client.clone().profile(&session("fixture")), Err(Error::RetryAfter {status:429,..})));
+    assert_eq!(api.call_count("execute.getPlaylist"), 1);
+    assert_eq!(api.call_count("users.get"), 0);
+}
+
+#[test]
 fn retry_after_http_date_preserves_service_error_and_defers_other_calls() {
     let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(60));
     let api = FakeApi::start_with_headers(move |_, _, _| (503, "{}".into(), vec![("Retry-After",date.clone())]));
@@ -282,60 +294,200 @@ fn a_write_through_the_app_is_not_retried_either() {
 }
 
 #[test]
-fn a_session_vk_stops_accepting_is_renewed_once_and_the_call_asked_again_once() {
+fn an_expired_vk_session_gets_exactly_one_renewal_and_one_new_attempt() {
     let _serial = serial();
-    for (code, text) in [(5, "User authorization failed"), (17, "Validation required")] {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let seen = hits.clone();
-        let api = FakeApi::start(move |_, body, _| {
-            seen.fetch_add(1, Ordering::SeqCst);
-            if body.contains("tokentokentoken-OLD") {
-                (200, format!(r#"{{"error":{{"error_code":{code},"error_msg":"{text}"}}}}"#))
-            } else {
-                (200, r#"{"response":{"count":0,"items":[]}}"#.into())
-            }
-        });
-        let token = FakeApi::start(|_, _, _| (200, token_ok("tokentokentoken-NEW")));
-        let (app, events) = app_for(&api.base, format!("{}/?act=web_token", token.base));
+    let api = FakeApi::start(|_, body, _| {
+        if body.contains("tokentokentoken-OLD") {
+            (200, r#"{"error":{"error_code":5}}"#.into())
+        } else {
+            (200, r#"{"response":{"count":0,"items":[]}}"#.into())
+        }
+    });
+    let token = FakeApi::start(|_, _, _| (200, token_ok("tokentokentoken-NEW")));
+    let (app, events) = app_for(&api.base, format!("{}/web_token", token.base));
+    app.sign_in(session("tokentokentoken-OLD"));
+    assert!(app.library(0, 10).is_ok());
+    assert_eq!(token.call_count("web_token"), 1);
+    assert_eq!(api.call_count("audio.get"), 2);
+    assert!(!events.lock().unwrap().iter().any(|e| matches!(e, UiEvent::SessionExpired)));
+}
+
+#[test]
+fn a_session_rejected_even_after_renewal_does_not_loop() {
+    let _serial = serial();
+    let api = FakeApi::start(|_, _, _| (200, r#"{"error":{"error_code":5}}"#.into()));
+    let token = FakeApi::start(|_, _, _| (200, token_ok("tokentokentoken-NEW")));
+    let (app, _) = app_for(&api.base, format!("{}/web_token", token.base));
+    app.sign_in(session("tokentokentoken-OLD"));
+    assert_eq!(app.library(0, 10).unwrap_err(), Error::Unauthorized);
+    assert_eq!(token.call_count("web_token"), 1);
+    assert_eq!(api.call_count("audio.get"), 2);
+}
+
+#[test]
+fn verification_and_application_permissions_do_not_refresh_or_discard_the_user_session() {
+    let _serial = serial();
+    for code in [14, 17, 28] {
+        let api = FakeApi::start(move |_, _, _| (200, format!(r#"{{"error":{{"error_code":{code},"error_msg":"private-marker"}}}}"#)));
+        let token = FakeApi::start(|_, _, _| (418, "{}".into()));
+        let (app, events) = app_for(&api.base, format!("{}/web_token", token.base));
         app.sign_in(session("tokentokentoken-OLD"));
-        assert!(app.library(0, 10).is_ok(), "error {code}");
-        assert_eq!(token.call_count("web_token"), 1, "error {code}: one renewal");
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "error {code}: asked again once");
+        let err = app.library(0, 10).unwrap_err();
+        assert!(matches!(err, Error::Vk {code: c, ..} if c == code));
+        assert!(!err.to_string().contains("private-marker"));
+        assert!(app.session_state().signed_in);
+        assert_eq!((token.call_count(""), api.call_count("")), (0, 1));
         assert!(!events.lock().unwrap().iter().any(|e| matches!(e, UiEvent::SessionExpired)));
     }
 }
 
 #[test]
-fn when_the_renewed_session_is_refused_too_it_gives_up_without_looping() {
+fn a_rate_limited_login_honors_retry_after_without_replaying_or_signing_out() {
     let _serial = serial();
-    for (code, expected) in [(5, Error::Unauthorized), (17, Error::Vk { code: 17, message: "Validation required".into() })] {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let seen = hits.clone();
-        let api = FakeApi::start(move |_, _, _| {
-            seen.fetch_add(1, Ordering::SeqCst);
-            (200, format!(r#"{{"error":{{"error_code":{code},"error_msg":"Validation required"}}}}"#))
-        });
-        let token = FakeApi::start(|_, _, _| (200, token_ok("tokentokentoken-NEW")));
-        let (app, _) = app_for(&api.base, format!("{}/?act=web_token", token.base));
+    let api = FakeApi::start(|_, _, _| (401, "{}".into()));
+    let token = FakeApi::start_with_headers(|_, _, _| (429, "{}".into(), vec![("Retry-After", "90".into())]));
+    let (app, events) = app_for(&api.base, format!("{}/web_token", token.base));
+    app.sign_in(session("tokentokentoken-OLD"));
+    assert_eq!(app.library(0, 10).unwrap_err(), Error::RetryAfter {status: 429, seconds: 90});
+    assert_eq!((token.call_count(""), api.call_count("")), (1, 1));
+    assert!(app.session_state().signed_in);
+    assert!(!events.lock().unwrap().iter().any(|e| matches!(e, UiEvent::SessionExpired)));
+}
+
+#[test]
+fn invalid_login_payloads_are_not_proof_of_expired_cookies() {
+    let _serial = serial();
+    let api = FakeApi::start(|_, _, _| (401, "{}".into()));
+    for body in ["{}".to_owned(), r#"{"type":"unexpected","data":{}}"#.into(), r#"{"type":"error"}"#.into(),
+        r#"{"type":"error","error":{"error_code":"not-an-integer"}}"#.into(), "x".repeat(256 * 1024 + 1)] {
+        let token = FakeApi::start(move |_, _, _| (200, body.clone()));
+        let (app, events) = app_for(&api.base, format!("{}/web_token", token.base));
         app.sign_in(session("tokentokentoken-OLD"));
-        assert_eq!(app.library(0, 10).unwrap_err(), expected);
-        assert_eq!(token.call_count("web_token"), 1, "error {code}: renewed once");
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "error {code}: two calls, no loop");
+        assert!(matches!(app.library(0, 10), Err(Error::Format(_))));
+        assert!(app.session_state().signed_in);
+        assert_eq!(token.call_count(""), 1);
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, UiEvent::SessionExpired)));
     }
 }
 
 #[test]
-fn a_failed_renewal_for_a_validation_error_keeps_the_original_answer() {
-    let _serial = serial();
-    let api = FakeApi::start(|_, _, _| (200, r#"{"error":{"error_code":17,"error_msg":"Validation required"}}"#.into()));
-    let token = FakeApi::start(|_, _, _| (500, "{}".into()));
-    let (app, _) = app_for(&api.base, format!("{}/?act=web_token", token.base));
-    app.sign_in(session("tokentokentoken-OLD"));
-    match app.library(0, 10).unwrap_err() {
-        Error::Vk { code, .. } => assert_eq!(code, 17),
-        other => panic!("{other:?}"),
+fn invalid_and_reserved_api_fields_are_rejected_before_io() {
+    let api = FakeApi::start(|_, _, _| (200, r#"{"response":1}"#.into()));
+    let client = VkClient::with_base(&api.base).unwrap();
+    let user = session("example");
+    for method in ["audio..get", ".users", "users.", "users.get/other"] {
+        assert_eq!(client.call(&user, method, &[]), Err(Error::InvalidRequest));
     }
-    assert!(app.session_state().signed_in, "a validation error is not a sign-out");
+    for key in ["", "access_token", "lang", "v", "https"] {
+        assert_eq!(client.call(&user, "users.get", &[(key, "example".into())]), Err(Error::InvalidRequest));
+    }
+    assert_eq!(client.call(&user, "users.get", &[("fields", "a".into()), ("fields", "b".into())]), Err(Error::InvalidRequest));
+    assert_eq!(api.call_count(""), 0);
+}
+
+#[test]
+fn a_malformed_internal_error_or_write_receipt_never_replays_a_mutation() {
+    let _serial = serial();
+    for body in [r#"{"error":{"error_code":10}}"#, r#"{"error":{"error_code":5.1}}"#,
+        r#"{"response":1,"error":{"error_code":5}}"#,
+        "bad JSON", r#"{"response":false}"#, r#"{"response":0}"#, r#"{"response":{"owner_id":7}}"#,
+        r#"{"response":{"id":12,"owner_id":64}}"#] {
+        let api = FakeApi::start(move |_, _, _| (200, body.into()));
+        let (app, _) = app_for(&api.base, "http://127.0.0.1:9/never".into());
+        app.sign_in(session("token"));
+        assert_eq!(app.create_playlist("Test", "").unwrap_err(), Error::UnconfirmedWrite, "{body}");
+        assert_eq!(api.call_count("audio.createPlaylist"), 1);
+    }
+    let api = FakeApi::start(|_, _, _| (503, "{}".into()));
+    let client = VkClient::with_base(&api.base).unwrap();
+    assert_eq!(client.call_limited(&session("token"), "audio.add", &[], 42), Err(Error::UnconfirmedWrite));
+    assert_eq!(api.call_count(""), 1);
+}
+
+#[test]
+fn vk_rate_limit_with_a_long_retry_after_and_preflight_remain_distinct_from_ambiguous_writes() {
+    let api = FakeApi::start_with_headers(|_, _, _| (200, r#"{"error":{"error_code":6}}"#.into(),
+        vec![("Retry-After", "60".into())]));
+    let client = VkClient::with_base(&api.base).unwrap();
+    let s = session("token");
+    assert_eq!(client.call(&s, "users.get", &[]), Err(Error::RetryAfter {status: 429, seconds: 60}));
+    assert!(matches!(client.call_once(&s, "audio.add", &[]), Err(Error::RetryAfter {status:429,..})));
+    assert_eq!(api.call_count(""), 1);
+}
+
+#[test]
+fn overflowing_remote_counts_and_page_ends_do_not_wrap() {
+    let api = FakeApi::start(|_,_,_| (200,r#"{"response":{"count":4294967298,"items":[{"id":1,"owner_id":7,"title":"example"}]}}"#.into()));
+    let client = VkClient::with_base(&api.base).unwrap();
+    let page = client.followed_albums(&session("token"), u32::MAX, 1).unwrap();
+    assert_eq!(page.total, u32::MAX);
+    assert_eq!(page.next_offset, None);
+}
+
+#[test]
+fn an_invalid_library_response_does_not_replace_the_users_library_with_an_empty_page() {
+    for body in [r#"{"response":false}"#, r#"{"response":{"count":12,"items":"broken"}}"#] {
+        let api = FakeApi::start(move |_, _, _| (200, body.into()));
+        let (app, _) = app_for(&api.base, "http://127.0.0.1:9/never".into());
+        app.sign_in(session("token"));
+        assert!(matches!(app.library(0, 10), Err(Error::Format(_))));
+        assert_eq!(api.call_count("audio.get"), 1);
+    }
+}
+
+#[test]
+fn replacing_a_session_cancels_sleeping_retries_without_resetting_server_cooldown() {
+    let api = FakeApi::start_with_headers(|_, _, _| (429, "{}".into(), vec![("Retry-After", "6".into())]));
+    let client = VkClient::with_base(&api.base).unwrap();
+    let worker = client.clone();
+    let (result, done) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        result.send(worker.call(&session("old"), "users.get", &[])).unwrap();
+    });
+    let started = Instant::now();
+    while client.cooldown_remaining().is_zero() && started.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(client.cooldown_remaining() > Duration::from_secs(2));
+    client.cancel_pending();
+    assert_eq!(done.recv_timeout(Duration::from_secs(2)).unwrap(), Err(Error::Cancelled));
+    thread.join().unwrap();
+    assert!(matches!(client.call(&session("new"), "users.get", &[]), Err(Error::RetryAfter {status:429,..})));
+    assert_eq!(api.call_count(""), 1);
+}
+
+#[test]
+fn cancellation_rejects_an_in_flight_response_from_the_previous_account() {
+    let (started, seen) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let api = FakeApi::start(move |_, _, _| {
+        started.send(()).unwrap();
+        proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+        (200, r#"{"response":[{"id":7,"first_name":"Old","last_name":"User"}]}"#.into())
+    });
+    let client = VkClient::with_base(&api.base).unwrap();
+    let old = client.clone();
+    let thread = std::thread::spawn(move || old.profile(&session("old")));
+    seen.recv_timeout(Duration::from_secs(3)).unwrap();
+    client.cancel_pending();
+    release.send(()).unwrap();
+    assert_eq!(thread.join().unwrap().unwrap_err(), Error::Cancelled);
+    assert_eq!(api.call_count(""), 1);
+}
+
+#[test]
+fn a_partial_mix_does_not_hide_a_permission_error() {
+    let api = FakeApi::start(|_, body, _| {
+        if body.split('&').any(|p| p == "offset=0") {
+            (200, r#"{"response":[{"id":7,"owner_id":-2,"artist":"Fixture","title":"Example","duration":5}]}"#.into())
+        } else {
+            (403, "{}".into())
+        }
+    });
+    let (app, _) = app_for(&api.base, "http://127.0.0.1:9/never".into());
+    app.sign_in(session("token"));
+    assert_eq!(app.mix().unwrap_err(), Error::Http(403));
+    assert!(app.session_state().signed_in);
 }
 
 /// Скриптовый источник локальных адресов.

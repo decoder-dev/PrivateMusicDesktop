@@ -77,6 +77,12 @@ impl<B: BlobBackend> SecretStore for BackendStore<B> {
         self.0.write(&json)
     }
 
+    fn begin_login(&self) -> Result<()> {
+        // Unlike a banked desktop keyring, the backend has one atomic slot.
+        // An explicitly replaced account must not return if the new save fails.
+        self.0.remove()
+    }
+
     fn clear(&self) -> Result<()> {
         self.0.remove()
     }
@@ -97,6 +103,112 @@ pub fn update_token(_token: Option<&str>) -> Result<()> {
 #[cfg(target_os = "android")]
 pub fn load_update_token() -> Result<Option<String>> {
     Ok(None)
+}
+
+/// Nonsecret on-disk manifests and caches share the same bounded, atomically
+/// published write primitive. Creating a new inode also avoids following a
+/// preexisting fixed-name temporary symlink or truncating a committed hard link.
+pub(crate) mod disk {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::path::Path;
+
+    pub fn create_new(path: &Path) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)] {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+
+    pub fn unique_suffix() -> String {
+        format!("{:016x}", rand::random::<u64>())
+    }
+
+    /// Inspect the file actually opened, without following a replaced leaf
+    /// symlink or blocking on a FIFO. It can still grow, so bound the read too.
+    pub fn read_regular_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        let file = crate::stream::fetch::open_regular_file(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid manifest file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "manifest exceeds size limit"));
+        }
+        Ok(bytes)
+    }
+
+    /// Reserve a fresh, private backup before renaming: two openers must not
+    /// both choose the same absent name and overwrite each other's original.
+    pub fn preserve_damaged(path: &Path, backup: &Path) -> io::Result<()> {
+        let name = backup.file_name().unwrap_or_default().to_string_lossy();
+        for attempt in 0..17 {
+            let destination = if attempt == 0 { backup.to_path_buf() }
+                else { backup.with_file_name(format!("{name}-{}", unique_suffix())) };
+            match create_new(&destination) {
+                Ok(reservation) => drop(reservation),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if attempt == 0 && !fs::symlink_metadata(&destination)?.is_file() {
+                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "unsafe backup destination"));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            // Atomically replace only the empty reservation we just created.
+            if let Err(error) = fs::rename(path, &destination) {
+                let _ = fs::remove_file(destination);
+                return Err(error);
+            }
+            sync_directory(&destination);
+            return Ok(());
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
+    pub fn sync_directory(path: &Path) {
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            // The rename is already visible. Failure to sync a directory (for
+            // example on a filesystem that does not support this) must not
+            // make callers roll back a transaction that has been committed.
+            if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+                log::warn!("could not sync cache directory: {error}");
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+        for _ in 0..16 {
+            let temporary = path.with_file_name(format!(".{filename}.{}.part", unique_suffix()));
+            let mut file = match create_new(&temporary) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let result = file.write_all(bytes).and_then(|_| file.sync_all());
+            drop(file); // Windows cannot rename an open, unshareable handle.
+            let result = result.and_then(|_| fs::rename(&temporary, path));
+            if result.is_err() {
+                let _ = fs::remove_file(temporary);
+            } else {
+                sync_directory(path);
+            }
+            return result;
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +270,18 @@ mod tests {
         assert_eq!(store.load().unwrap().unwrap().refresh_cookie, session.refresh_cookie);
         store.clear().unwrap();
         assert!(store.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn explicit_account_replacement_does_not_restore_the_previous_blob() {
+        let store = BackendStore::new(MemoryBlob(Mutex::new(None)));
+        let mut session = sample();
+        store.save(&session).unwrap();
+        store.begin_login().unwrap();
+        assert!(store.load().unwrap().is_none()); // replacement is not persisted yet
+        session.user_id = Some(6);
+        store.save(&session).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().user_id, Some(6));
     }
 
     #[test]

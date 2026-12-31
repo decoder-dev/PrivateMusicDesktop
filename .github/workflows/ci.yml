@@ -55,7 +55,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
+        env:
+          # Audio E2E uses synthetic real-time sinks, local HTTP and FFmpeg.
+          # Bound concurrent fixtures so hosted-runner starvation is not mistaken for playback failure.
+          RUST_TEST_THREADS: '2'
+          PM_REQUIRE_FFMPEG: '1'
         run: cargo test --workspace --locked
+
+      - name: Verify Linux keyring upgrade in a private session bus
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring libsecret-tools
+          timeout 3m scripts/test-linux-keyring.sh
 
       - name: Release manifest tests
         if: runner.os == 'Linux'

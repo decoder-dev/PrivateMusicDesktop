@@ -125,16 +125,10 @@ fn a_list_of_bare_stubs_is_replaced_by_the_catalogue() {
 }
 
 #[test]
-fn a_community_album_without_a_key_is_resolved_through_search_then_opened() {
+fn an_album_opens_by_exact_locator_without_searching_for_a_key() {
     let api = FakeApi::start(|url, body, _| match method(url) {
-        "audio.searchAlbums" => {
-            assert!(body.contains("count=30"), "{body}");
-            (200, r#"{"response":{"count":2,"items":[
-                {"id":500,"owner_id":-9,"title":"Раскраски для взрослых","access_key":"other","main_artists":[{"name":"Кто-то"}]},
-                {"id":13859017,"owner_id":-2000859017,"title":"Раскраски для взрослых","access_key":"found","main_artists":[{"name":"Монеточка"}]}]}}"#.into())
-        }
         "execute.getPlaylist" => {
-            assert!(body.contains("access_key=found") && body.contains("id=13859017") && body.contains("need_playlist=1"), "{body}");
+            assert!(!body.contains("access_key") && body.contains("id=13859017") && body.contains("need_playlist=1"), "{body}");
             assert!(body.contains("audio_offset=0") && body.contains("audio_count=2"), "{body}");
             (200, format!(
                 r#"{{"response":{{"playlist":{{"id":13859017,"owner_id":-2000859017,"title":"Раскраски для взрослых","count":13,
@@ -148,7 +142,8 @@ fn a_community_album_without_a_key_is_resolved_through_search_then_opened() {
     let found = app(&api.base).album_tracks(&release(-2000859017), 0, 2).unwrap();
     assert_eq!(found.tracks.items.len(), 2);
     assert_eq!((found.tracks.total, found.tracks.next_offset), (13, Some(2)));
-    assert_eq!(found.album.access_key.as_deref(), Some("found"));
+    assert!(found.album.access_key.is_none());
+    assert_eq!(api.call_count(""), 1);
     assert!(found.album.is_followed);
     assert_eq!(found.album.year, Some(2018));
     assert_eq!(found.album.follow_hash.as_deref(), Some("fh"));
@@ -156,61 +151,46 @@ fn a_community_album_without_a_key_is_resolved_through_search_then_opened() {
 }
 
 #[test]
-fn denied_access_looks_the_key_up_again() {
-    let api = FakeApi::start(|url, body, _| match method(url) {
-        "execute.getPlaylist" if body.contains("access_key=stale") => {
-            (200, r#"{"error":{"error_code":15,"error_msg":"Access denied: access to users audio is denied"}}"#.into())
-        }
-        "execute.getPlaylist" => {
-            assert!(body.contains("access_key=fresh"), "{body}");
-            (200, format!(r#"{{"response":{{"audios":[{}]}}}}"#, audio(1, "Каждый раз", None)))
-        }
-        "audio.getPlaylistById" => (200, r#"{"error":{"error_code":15,"error_msg":"Access denied"}}"#.into()),
-        "audio.searchAlbums" => (200, r#"{"response":{"count":1,"items":[
-            {"id":13859017,"owner_id":-2000859017,"title":"Раскраски для взрослых","access_key":"fresh"}]}}"#.into()),
-        other => panic!("unexpected {other}"),
-    });
-    let album = Album { access_key: Some("stale".into()), ..release(-2000859017) };
-    let found = app(&api.base).album_tracks(&album, 0, 100).unwrap();
-    assert_eq!(found.tracks.items[0].title, "Каждый раз");
-    assert_eq!(found.tracks.next_offset, None);
-}
-
-#[test]
-fn when_every_playlist_method_refuses_the_album_is_rebuilt_from_search() {
-    let api = FakeApi::start(|url, body, _| match method(url) {
-        "execute.getPlaylist" | "audio.getPlaylistById" => (200, r#"{"error":{"error_code":201,"error_msg":"Access denied"}}"#.into()),
-        "audio.searchAlbums" => (200, r#"{"response":{"count":0,"items":[]}}"#.into()),
-        "audio.search" => {
-            assert!(body.contains("count=100"), "{body}");
-            (200, format!(
-                r#"{{"response":{{"count":3,"items":[{},{},{}]}}}}"#,
-                audio(1, "Каждый раз", Some((13859017, -2000859017, "Раскраски для взрослых"))),
-                audio(2, "Чужая", None).replace(r#""artist":"Монеточка""#, r#""artist":"Другой""#),
-                audio(3, "Нимфоманка", Some((13859017, -2000859017, "Раскраски для взрослых")))
-            ))
-        }
-        "audio.searchArtists" | "audio.getAudiosByArtist" => (200, r#"{"response":{"count":0,"items":[]}}"#.into()),
-        "catalog.getAudioArtist" => (200, r#"{"response":{}}"#.into()),
-        other => panic!("unexpected {other}"),
-    });
-    let album = Album { access_key: Some("k".into()), ..release(-2000859017) };
-    let found = app(&api.base).album_tracks(&album, 0, 100).unwrap();
-    assert_eq!(found.tracks.items.iter().map(|t| t.track_id).collect::<Vec<_>>(), [1, 3]);
-}
-
-#[test]
-fn an_album_nothing_can_open_says_so_in_one_error() {
-    let api = FakeApi::start(|url, _, _| match method(url) {
-        "execute.getPlaylist" | "audio.getPlaylistById" => (200, r#"{"error":{"error_code":15,"error_msg":"Access denied"}}"#.into()),
-        "audio.searchAlbums" | "audio.search" | "audio.searchArtists" => (200, r#"{"response":{"count":0,"items":[]}}"#.into()),
-        other => panic!("unexpected {other}"),
-    });
-    let album = Album { access_key: Some("k".into()), ..release(-2000859017) };
-    match app(&api.base).album_tracks(&album, 0, 100) {
-        Err(Error::Vk { code: 15, message }) => assert!(message.contains("album"), "{message}"),
-        other => panic!("{other:?}"),
+fn album_access_denials_are_terminal_and_do_not_trigger_search() {
+    for code in [7, 15, 201] {
+        let api = FakeApi::start(move |_, _, _| (200, format!(r#"{{"error":{{"error_code":{code},"error_msg":"private"}}}}"#)));
+        let album = Album { access_key: Some("selected".into()), ..release(-2000859017) };
+        let err = app(&api.base).album_tracks(&album, 0, 100).unwrap_err();
+        assert!(matches!(err, Error::Vk {code: c, ..} if c == code));
+        assert_eq!(api.call_count("execute.getPlaylist"), 1);
+        assert_eq!(api.call_count(""), 1);
     }
+}
+
+#[test]
+fn valid_empty_or_filtered_album_is_not_replaced_by_search_hits() {
+    for rows in ["[]", "null", r#"[{"type":"advertisement"}]"#] {
+        let api = FakeApi::start(move |_, _, _| (200, format!(r#"{{"response":{{"audios":{rows}}}}}"#)));
+        let found = app(&api.base).album_tracks(&release(-2), 0, 100).unwrap();
+        assert!(found.tracks.items.is_empty());
+        if rows != r#"[{"type":"advertisement"}]"# { assert_eq!(found.tracks.next_offset, None); }
+        assert_eq!(api.call_count(""), 1);
+    }
+}
+
+#[test]
+fn a_malformed_playlist_response_never_falls_back_to_another_album() {
+    for body in [r#"{"response":{"audios":"broken"}}"#,
+        r#"{"response":{"playlist":{"id":100,"owner_id":-2,"title":"Other"},"audios":[]}}"#] {
+        let api = FakeApi::start(move |_, _, _| (200, body.into()));
+        assert!(matches!(app(&api.base).album_tracks(&release(-2), 0, 100), Err(Error::Format(_))));
+        assert_eq!(api.call_count(""), 1);
+    }
+}
+
+#[test]
+fn a_partial_execute_response_does_not_hide_nested_access_denials() {
+    let api = FakeApi::start(|_, _, _| (200,
+        r#"{"response":{"audios":[]},"execute_errors":[{"error_code":3},{"error_code":15,"error_msg":"private-marker"}]}"#.into()));
+    let err = app(&api.base).album_tracks(&release(-2), 0, 100).unwrap_err();
+    assert!(matches!(err, Error::Vk {code: 15, ..}));
+    assert!(!err.to_string().contains("private-marker"));
+    assert_eq!(api.call_count(""), 1);
 }
 
 #[test]

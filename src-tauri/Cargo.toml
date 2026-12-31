@@ -34,7 +34,8 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
 sys-locale = "0.3"
-souvlaki = { version = "0.8", default-features = false, features = ["use_zbus"] }
+# Souvlaki's maintained libdbus MPRIS backend avoids the obsolete zbus 3 resolver chain.
+souvlaki = { version = "0.8", default-features = false, features = ["use_dbus"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "=2.14.1"
 tokio = { version = "1", features = ["sync", "time", "macros"] }

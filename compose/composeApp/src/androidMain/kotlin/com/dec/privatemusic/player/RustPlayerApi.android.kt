@@ -1,18 +1,20 @@
 package com.dec.privatemusic.player
 
 import android.content.Context
+import java.util.concurrent.atomic.AtomicLong
 
 private val sharedTransport by lazy { JniTransport() }
 private val sharedApi by lazy { RustPlayerApi(sharedTransport) }
 
 private class JniTransport : RustTransport {
-    private val pointer = RustPlayerApiJni.pm_engine_new(
+    private val pointer = AtomicLong(RustPlayerApiJni.pm_engine_new(
         AndroidPlayerRuntime.applicationContext(), AndroidPlayerRuntime.dataPath(),
-    )
+    ).also { if (it == 0L) throw PlayerException("Could not start engine", "internal") })
 
-    override fun command(raw: String): String = RustPlayerApiJni.pm_engine_command(pointer, raw)
-    override fun poll(): String? = RustPlayerApiJni.pm_engine_poll_event(pointer)
-    override fun free() = RustPlayerApiJni.pm_engine_free(pointer)
+    override fun command(raw: String): String = RustPlayerApiJni.pm_engine_command(pointer.get(), raw)
+        ?: throw PlayerException("Null engine response", "internal")
+    override fun poll(): String? = RustPlayerApiJni.pm_engine_poll_event(pointer.get())
+    override fun free() = RustPlayerApiJni.pm_engine_free(pointer.getAndSet(0L))
 }
 
 private val sharedPlayer by lazy {
@@ -23,6 +25,8 @@ private val sharedPlayer by lazy {
 }
 
 actual fun platformPlayerApi(): PlayerApi = sharedPlayer
+fun platformPausePlayback() = sharedApi.pausePlayback()
+fun platformResumePlayback() = sharedApi.resumePlayback()
 actual fun platformSignIn(session: Session) = sharedApi.signIn(session)
 actual fun platformSignOut() = sharedApi.signOut()
 actual fun platformSessionState(): SessionState = sharedApi.sessionState()
@@ -40,6 +44,6 @@ object RustPlayerApiJni {
 
     @JvmStatic external fun pm_engine_new(context: Context, dataDir: String): Long
     @JvmStatic external fun pm_engine_free(pointer: Long)
-    @JvmStatic external fun pm_engine_command(pointer: Long, raw: String): String
+    @JvmStatic external fun pm_engine_command(pointer: Long, raw: String): String?
     @JvmStatic external fun pm_engine_poll_event(pointer: Long): String?
 }

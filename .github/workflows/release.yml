@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - "compose/settings.gradle.kts"
+      - "compose/build.gradle.kts"
+      - "scripts/verify-compose-apk.py"
       - "compose/composeApp/build.gradle.kts"
       - "compose/androidApp/build.gradle.kts"
       - ".github/workflows/release.yml"
@@ -43,7 +45,7 @@ jobs:
           android_version=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)"$/\1/p' compose/androidApp/build.gradle.kts)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$android_version" == "$version" ]]
-          [[ -z "$VERSION" || "$VERSION" == "v$version" ]]
+          [[ -z "$VERSION" || "${VERSION#v}" == "$version" ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   desktop:
@@ -151,7 +153,9 @@ jobs:
           . scripts/android-ci-env.sh
           scripts/android-ci-sdk.sh "ndk;${NDK_VERSION}" "platforms;android-36" "build-tools;36.0.0"
           rustup target add aarch64-linux-android
-      - name: Load optional release signing key
+      # Only a pushed version tag is a release. PRs and manual checks never receive signing credentials.
+      - name: Load required release signing key
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         id: key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -160,46 +164,38 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            umask 077
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            chmod 600 "$RUNNER_TEMP/release.jks"
-            echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
-            echo "mode=release" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Release signing secrets are incomplete; using a temporary debug signature."
-            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::Release signing credentials are incomplete. An unsigned or debug-signed APK will not be published."
+            exit 1
           fi
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
       - name: Build Android release with Rust JNI
         working-directory: compose
         env:
           ANDROID_KEYSTORE_PATH: ${{ steps.key.outputs.path }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ steps.key.outputs.mode == 'release' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-          ANDROID_KEY_ALIAS: ${{ steps.key.outputs.mode == 'release' && secrets.ANDROID_KEY_ALIAS || '' }}
-          ANDROID_KEY_PASSWORD: ${{ steps.key.outputs.mode == 'release' && secrets.ANDROID_KEY_PASSWORD || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ steps.key.outputs.path != '' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ steps.key.outputs.path != '' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ steps.key.outputs.path != '' && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: gradle --no-daemon :androidApp:assembleRelease -Dpm.rust.abi=arm64-v8a
-      - name: Sign fallback package and collect APK
+      - name: Verify signed package and collect APK
         env:
           VERSION: ${{ needs.validate.outputs.version }}
-          MODE: ${{ steps.key.outputs.mode }}
+          PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
-          . scripts/android-ci-env.sh >/dev/null
           mkdir -p dist
-          output="dist/PrivateMusic_${VERSION}_android-arm64.apk"
-          unsigned="compose/androidApp/build/outputs/apk/release/androidApp-release-unsigned.apk"
-          if [ -f "$unsigned" ]; then
-            [ "$MODE" = "debug" ]
-            scripts/android-debug-sign.sh "$unsigned" "$output"
+          source_dir=compose/androidApp/build/outputs/apk/release
+          if [[ "$PUBLISH" == true ]]; then
+            output="dist/PrivateMusic_${VERSION}_android-arm64.apk"
+            cp "$source_dir/androidApp-release.apk" "$output"
+            python3 scripts/verify-compose-apk.py "$output" --abi arm64-v8a --version "$VERSION" --publish
           else
-            cp compose/androidApp/build/outputs/apk/release/androidApp-release.apk "$output"
+            output="dist/PrivateMusic_${VERSION}_android-arm64-ci-only.apk"
+            scripts/android-debug-sign.sh "$source_dir/androidApp-release-unsigned.apk" "$output"
+            python3 scripts/verify-compose-apk.py "$output" --abi arm64-v8a --version "$VERSION"
           fi
-          apksigner="$(find "$ANDROID_HOME/build-tools/36.0.0" -name apksigner -type f | head -1)"
-          "$apksigner" verify --verbose "$output"
-          aapt2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
-          "$aapt2" dump badging "$output" | grep -q "versionName='$VERSION'"
-          "$aapt2" dump badging "$output" | grep -q "package: name='com.dec.privatemusic2.android'"
-          unzip -l "$output" | grep -q 'lib/arm64-v8a/libprivate_music_engine.so'
       - name: Remove signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
@@ -209,10 +205,20 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
+  # Tags can point at a commit that was never tested on main. Verify this exact
+  # checkout, including the shared UI tests and offline emulator, before publishing.
+  preflight:
+    name: Test release commit
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: validate
+    uses: ./.github/workflows/compose.yml
+    permissions:
+      contents: read
+
   publish:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [validate, desktop, android]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [validate, preflight, desktop, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

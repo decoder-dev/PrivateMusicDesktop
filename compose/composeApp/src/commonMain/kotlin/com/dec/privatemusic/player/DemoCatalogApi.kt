@@ -13,10 +13,10 @@ class DemoCatalogApi : CatalogApi {
     private val demoFriend = Profile(2, "Demo", "Listener")
     private val listened = demoTracks.map { ListeningEntry(it, 1_790_000_000) }.toMutableList()
 
-    override fun library(offset: Int, count: Int): TrackPage = TrackPage(library.drop(offset).take(count), library.size)
+    override fun library(offset: Int, count: Int): TrackPage = trackPage(library, offset, count)
     override fun search(query: String, offset: Int, count: Int): TrackPage {
         val matches = demoTracks.filter { "${it.artist} ${it.title}".contains(query, ignoreCase = true) }
-        return TrackPage(matches.drop(offset).take(count), matches.size)
+        return trackPage(matches, offset, count)
     }
     override fun catalogMixes(): List<MusicMix> = listOf(
         MusicMix("common", "Мой микс", "Демонстрационная подборка"),
@@ -100,6 +100,9 @@ class DemoCatalogApi : CatalogApi {
     override fun localAudio(): List<OfflineTrack> = emptyList()
     override fun importLocalAudio(path: String, displayName: String): OfflineTrack =
         throw PlayerException("Импорт доступен в обычном режиме.")
+    override fun editLocalAudioMetadata(trackId: String, labels: LocalAudioLabels): OfflineTrack =
+        throw PlayerException("В деморежиме нет импортированных файлов.", "unavailable")
+    override fun downloadDetails(trackId: String): DownloadDetails? = null // Demo mode has no real file facts.
     override fun download(track: Track): OfflineTrack {
         val item = OfflineTrack(track, "demo://${track.key}", 0, 0)
         if (offline.none { it.track.key == track.key }) offline += item

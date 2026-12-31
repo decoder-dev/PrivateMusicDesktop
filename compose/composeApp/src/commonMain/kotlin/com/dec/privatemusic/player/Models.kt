@@ -82,6 +82,26 @@ data class AudioPreferences(
     val output_device: String? = null,
 )
 
+/** Portable sonic controls only; no output route, account or network options. */
+@Serializable
+data class SoundPresetSettings(
+    val normalization: Boolean,
+    val processing: AudioProcessing,
+    val equalizer: List<Float>?,
+) {
+    internal fun valid() = processing.preamp.isFinite() && processing.preamp in -12f..6f &&
+        processing.spatialIntensity.isFinite() && processing.spatialIntensity in 0f..1f &&
+        (equalizer == null || equalizer.size == 10 && equalizer.all { it.isFinite() && it in -12f..12f })
+}
+
+@Serializable
+data class SoundPreset(val id: Long, val name: String, val settings: SoundPresetSettings)
+
+@Serializable
+internal data class PortableSoundPreset(val format: String, val version: Int, val name: String, val settings: SoundPresetSettings)
+
+internal data class SoundPresetPage(val items: List<SoundPreset> = emptyList(), val loaded: Boolean = false, val error: String? = null)
+
 @Serializable
 data class QueueHistoryItem(
     val id: String,

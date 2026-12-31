@@ -419,11 +419,15 @@ mod tests {
 
         // VK says "not signed in": nothing is adopted and the UI hears why.
         let refused = serde_json::json!({
-            "event": "success", "cookieHeader": "remixsid=a", "webTokenJson": r#"{"type":"error"}"#, "userAgent": "UA"
+            "event": "success", "cookieHeader": "remixsid=a", "webTokenJson": r#"{"type":"error","error_info":"not signed in"}"#, "userAgent": "UA"
         })
         .to_string();
         let message = handle_event(LoginEvent::from_json(&refused), |_| panic!("must not sign in"));
         assert_eq!(message, "error:unauthorized");
+        let malformed = serde_json::json!({
+            "event": "success", "cookieHeader": "remixsid=a", "webTokenJson": r#"{"type":"error"}"#, "userAgent": "UA"
+        }).to_string();
+        assert_eq!(handle_event(LoginEvent::from_json(&malformed), |_| panic!("must not sign in")), "error:format");
         assert_eq!(handle_event(LoginEvent::LoadFailed, |_| panic!()), "loadfailed");
     }
 }

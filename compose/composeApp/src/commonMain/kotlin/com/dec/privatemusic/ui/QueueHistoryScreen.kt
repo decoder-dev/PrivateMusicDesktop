@@ -28,15 +28,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dec.privatemusic.player.PlayerViewModel
 import com.dec.privatemusic.player.QueueHistoryItem
+import com.dec.privatemusic.player.playbackKey
 import com.dec.privatemusic.player.SessionState
 import com.dec.privatemusic.player.formatQueueHistoryDate
 
 @Composable
 internal fun QueueHistoryScreen(viewModel: PlayerViewModel, session: SessionState, onBack: () -> Unit) {
-    val entries by viewModel.queueHistory.collectAsState()
-    val error by viewModel.error.collectAsState()
-    var selected by remember(session.signed_in, session.profile) { mutableStateOf<QueueHistoryItem?>(null) }
-    LaunchedEffect(viewModel, session.signed_in, session.profile) { viewModel.refreshQueueHistory() }
+    val current by viewModel.historyPage.collectAsState()
+    val key = session.playbackKey()
+    val page = current.takeIf { it.scope == key }
+    val entries = page?.entries.orEmpty()
+    val error = page?.error
+    val playbackError by viewModel.error.collectAsState()
+    var selected by remember(key, page) { mutableStateOf<QueueHistoryItem?>(null) }
+    LaunchedEffect(viewModel, key) { viewModel.refreshQueueHistory(session) }
 
     selected?.let { entry ->
         AlertDialog(
@@ -44,7 +49,7 @@ internal fun QueueHistoryScreen(viewModel: PlayerViewModel, session: SessionStat
             title = { Text("Восстановить очередь?") },
             text = { Text("«${entry.title}» будет готов к воспроизведению с позиции ${formatTime(entry.position.toInt())}.") },
             confirmButton = {
-                TextButton({ selected = null; viewModel.restoreQueue(entry.id) }) { Text("Восстановить") }
+                TextButton({ selected = null; page?.let { viewModel.restoreQueue(entry.id, it) } }) { Text("Восстановить") }
             },
             dismissButton = { TextButton({ selected = null }) { Text("Отмена") } },
         )
@@ -60,8 +65,11 @@ internal fun QueueHistoryScreen(viewModel: PlayerViewModel, session: SessionStat
                 PageTitle("История очередей", Modifier.weight(1f))
             }
         }
-        error?.let { item { ErrorNotice(it) } }
-        if (entries.isEmpty() && error == null) {
+        (error ?: playbackError)?.let { item { ErrorNotice(it) } }
+        if (error != null) item { TextButton({ viewModel.refreshQueueHistory(session) }) { Text("Повторить") } }
+        if (page == null || page.loading) {
+            item { Text("Загрузка истории очередей…", color = TextMuted) }
+        } else if (entries.isEmpty() && error == null) {
             item { EmptyState(MusicIcon.Queue, "История пока пуста", "Предыдущая очередь сохраняется при замене или редактировании.") }
         }
         items(entries, key = { it.id }) { entry ->

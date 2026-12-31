@@ -41,6 +41,8 @@ interface CatalogApi {
     fun downloads(): List<OfflineTrack>
     fun localAudio(): List<OfflineTrack>
     fun importLocalAudio(path: String, displayName: String): OfflineTrack
+    fun editLocalAudioMetadata(trackId: String, labels: LocalAudioLabels): OfflineTrack
+    fun downloadDetails(trackId: String): DownloadDetails?
     fun download(track: Track): OfflineTrack
     fun removeDownload(trackId: String): Boolean
     fun lyrics(track: Track): Lyrics?
@@ -77,6 +79,7 @@ data class SessionState(
     val signed_in: Boolean = false,
     val profile: Profile? = null,
     val persistent: Boolean = true,
+    val generation: Long = 0,
 )
 
 @Serializable
@@ -103,6 +106,41 @@ data class OfflineTrack(
     val bytes: Long,
     val added: Long,
 )
+
+/** Facts checked by the native offline store. No guessed bitrate or private filesystem path. */
+@Serializable
+data class DownloadDetails(val format: String, val bytes: Long, val added: Long, val available: Boolean)
+
+internal fun isLocalTrackKey(key: String): Boolean {
+    val id = key.removePrefix("0_").toLongOrNull() ?: return false
+    return id > 0 && key == "0_$id"
+}
+
+/** Display labels stored in the application's index, never written to the source file. */
+data class LocalAudioLabels(val title: String, val artist: String = "", val album: String = "") {
+    constructor(track: Track) : this(track.title, track.artist, track.album_title.orEmpty())
+
+    internal fun trimmed() = LocalAudioLabels(title.trim(), artist.trim(), album.trim())
+
+    internal fun validationError(): String? {
+        for ((label, text) in listOf("Название" to title, "Исполнитель" to artist, "Альбом" to album)) {
+            if (text.any { it.isISOControl() }) return "Поле «$label» не должно содержать переносов строк или управляющих символов."
+            // Rust counts Unicode scalar values, not UTF-16 code units. A supplementary character counts once.
+            if (text.length > 2000 || text.trim().count { !it.isLowSurrogate() } > 500 || text.encodeToByteArray().size > 2000) {
+                return "Поле «$label» слишком длинное (до 500 символов)."
+            }
+            if (text.indices.any { i ->
+                (text[i].isHighSurrogate() && text.getOrNull(i + 1)?.isLowSurrogate() != true) ||
+                    (text[i].isLowSurrogate() && text.getOrNull(i - 1)?.isHighSurrogate() != true)
+            }) return "Поле «$label» содержит недопустимый символ."
+        }
+        return if (title.isBlank()) "Введите название трека." else null
+    }
+
+    internal fun canSave(original: Track, available: Boolean, saving: Boolean): Boolean =
+        isLocalTrackKey(original.key) && available && !saving && validationError() == null &&
+            trimmed() != LocalAudioLabels(original).trimmed()
+}
 
 @Serializable
 data class ArtistRef(

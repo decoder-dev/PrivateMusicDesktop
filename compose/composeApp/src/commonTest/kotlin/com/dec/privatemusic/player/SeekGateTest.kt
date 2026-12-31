@@ -50,4 +50,18 @@ class SeekGateTest {
         gate.track("7_2")
         assertTrue(gate.shouldRender(0.0))
     }
+
+    @Test
+    fun cancelledDuplicateOrEmptyCompletionCannotSeek() = runTest {
+        val gate = SeekGate(this)
+        assertFalse(gate.commitPreviewed(0.0))
+        gate.track("a")
+        gate.preview()
+        gate.track("b")
+        assertFalse(gate.commitPreviewed(80.0))
+        gate.preview()
+        assertFalse(gate.commitPreviewed(Double.NaN))
+        assertTrue(gate.commitPreviewed(30.0))
+        assertFalse(gate.commitPreviewed(30.0))
+    }
 }

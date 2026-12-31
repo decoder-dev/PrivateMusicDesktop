@@ -280,12 +280,22 @@ fn a_cdn_cooldown_does_not_skip_tracks_or_trigger_a_stall_and_pause_cancels_it()
     let media = FakeApi::start_with_headers(|_,_,_|(429,"{}".into(),vec![("Retry-After","120".into())]));
     let vk = FakeApi::start(|_,_,_|(200,"{}".into()));
     let rig=rig(&vk.base,1.0);
-    rig.controller.set_recovery_policy(RecoveryPolicy{time_scale:0.02,stall_after:Duration::from_secs(25),..RecoveryPolicy::default()});
+    // Give a cold loopback client and the audio worker time to deliver the *first*
+    // HTTP response on busy CI. Afterwards wait past this very same watchdog interval:
+    // an already announced 120-second cooldown must not be mistaken for a stalled decoder.
+    let stall = Duration::from_secs(3);
+    rig.controller.set_recovery_policy(RecoveryPolicy { time_scale: 1.0, stall_after: stall, ..RecoveryPolicy::default() });
     rig.controller.play_tracks(vec![track(1,Some(format!("{}/music",media.base))),track(2,None)],0);
     wait_for("service cooldown",|| !rig.recoveries(RecoveryPhase::Retrying).is_empty());
-    std::thread::sleep(Duration::from_millis(650));
-    assert_eq!(rig.recoveries(RecoveryPhase::Retrying).len(),1,"server wait is not a decoder stall");
-    assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event,UiEvent::Recovery{kind,retry_in_secs:Some(120),..} if kind=="service")));
+    std::thread::sleep(stall + Duration::from_millis(150));
+    let observed: Vec<_> = rig.events.lock().unwrap().iter().filter_map(|event| match event {
+        UiEvent::Recovery { kind, retry_in_secs, .. } => Some((kind.clone(), *retry_in_secs)),
+        _ => None,
+    }).collect();
+    assert_eq!(rig.recoveries(RecoveryPhase::Retrying).len(), 1,
+        "server wait is not a decoder stall: {observed:?}, fixture requests {}, API lookups {}", media.call_count("/music"), vk.call_count("audio.getById"));
+    assert!(observed.iter().any(|(kind, wait)| kind == "service" && *wait == Some(120)),
+        "observed recovery timers {observed:?}, fixture requests {}, API lookups {}", media.call_count("/music"), vk.call_count("audio.getById"));
     assert_eq!(rig.controller.state().track.as_ref().unwrap().track_id,1);
     assert_eq!(media.call_count("/music"),1);
     assert_eq!(vk.call_count("audio.getById"),0);
@@ -646,4 +656,35 @@ fn end_of_track_timer_does_not_advance_the_queue() {
     rig.wait_state("end of the first track", |s| s.status == Status::Idle);
     assert_eq!(rig.controller.state().track.unwrap().track_id, 1);
     assert_eq!(rig.controller.state().queue_len, 2);
+}
+
+#[test]
+fn pressing_next_joins_the_lookup_already_started_by_prefetch() {
+    // All media here are the repository's synthetic, offline calibration fixtures.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("first.wav");
+    std::fs::write(&source, include_bytes!("fixtures/local-audio/sample.wav")).unwrap();
+    std::fs::write(dir.path().join("second.mp3"), include_bytes!("fixtures/local-audio/sample.mp3")).unwrap();
+    let library = Arc::new(pm_engine::offline::OfflineStore::open(dir.path().join("library")).unwrap());
+    let first = library.import_local(pm_engine::local_audio::inspect(&source, "first.wav").unwrap()).unwrap();
+    let server = common::Server::start(dir.path().into());
+    let url = format!("{}/second.mp3", server.base);
+    let release = Arc::new(AtomicBool::new(false));
+    let blocked = release.clone();
+    let vk = FakeApi::start(move |_, _, _| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !blocked.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (200, serde_json::json!({"response":[{"owner_id":7,"id":2,"title":"Fixture 2","artist":"Test","duration":1,"url":url}]}).to_string())
+    });
+    let rig = rig(&vk.base, 0.1);
+    rig.controller.set_offline(library);
+    rig.controller.play_tracks(vec![first.track, track(2, None)], 0);
+    wait_for("the speculative lookup to begin", || vk.call_count("/method/audio.getById") == 1);
+    rig.controller.next();
+    assert_eq!(rig.controller.state().track.unwrap().track_id, 2);
+    release.store(true, Ordering::SeqCst);
+    rig.wait_state("the selected next track to play", |s| s.status == Status::Playing && s.track.as_ref().is_some_and(|t| t.track_id == 2));
+    assert_eq!(vk.call_count("/method/audio.getById"), 1, "manual selection must reuse the in-flight lookup");
 }

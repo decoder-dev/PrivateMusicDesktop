@@ -60,6 +60,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(project(":composeApp"))
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.core:core-ktx:1.16.0")
@@ -73,7 +74,7 @@ val nativeLibrary = rustOutput.resolve("$rustTarget/release/libprivate_music_eng
 
 tasks.register<Exec>("cargoBuildPrivateMusic") {
     workingDir = rustRoot
-    commandLine("cargo", "build", "--release", "--target", rustTarget)
+    commandLine("cargo", "build", "--locked", "--release", "--target", rustTarget)
 }
 
 tasks.register<Copy>("packagePrivateMusicJni") {

@@ -8,7 +8,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -60,27 +65,47 @@ fun PrivateMusicApp(
     onImportLocalAudio: LocalAudioPicker? = null,
     onPickLrc: LrcPicker? = null,
 ) {
-    val state by viewModel.state.collectAsState()
-    val queue by viewModel.queue.collectAsState()
-    val playerError by viewModel.error.collectAsState()
+    val observedState by viewModel.state.collectAsState()
+    val observedQueue by viewModel.queue.collectAsState()
+    val observedError by viewModel.error.collectAsState()
     val session by sessionViewModel.state.collectAsState()
-    val catalogApi = remember(session.signed_in) { platformCatalogApi() }
-    val catalog = remember(catalogApi) { CatalogViewModel(catalogApi) }
-    var libraryPath by remember(catalogApi) { mutableStateOf<List<LibrarySelection>>(emptyList()) }
-    val library by catalog.library.collectAsState()
-    val recommendations by catalog.recommendations.collectAsState()
-    val catalogError by catalog.error.collectAsState()
+    val playbackKey = session.playbackKey()
+    var boundPlaybackKey by remember(viewModel) { mutableStateOf<PlaybackSessionKey?>(null) }
+    val playerBound = boundPlaybackKey == playbackKey
+    val currentPlayerState = viewModel.state.value
+    val currentQueue = viewModel.queue.value
+    val currentError = viewModel.error.value
+    val state = if (!playerBound) PlayerState() else observedState.takeIf { it == currentPlayerState } ?: currentPlayerState
+    val queue = if (!playerBound) QueueEvent() else observedQueue.takeIf { it == currentQueue } ?: currentQueue
+    val playerError = if (!playerBound) null else observedError.takeIf { it == currentError } ?: currentError
+    val catalogApi = remember(session.generation, session.signed_in) { platformCatalogApi() }
+    // Platform API is often a shared singleton; account generation, not object
+    // identity, owns the catalog and any in-flight results.
+    val catalog = remember(catalogApi, session.generation, session.signed_in) { CatalogViewModel(catalogApi) }
+    var libraryPath by remember(catalog) { mutableStateOf<List<LibrarySelection>>(emptyList()) }
+    val (libraryState, recommendationsState, downloadsState) = key(catalog) {
+        val library by catalog.libraryState.collectAsState()
+        val recommendations by catalog.recommendationsState.collectAsState()
+        val downloads by catalog.downloadsState.collectAsState()
+        Triple(library, recommendations, downloads)
+    }
+    val library = libraryState.items
+    val recommendations = recommendationsState.value
     val tracks = when {
         catalog.isDemo -> library.ifEmpty { recommendations.ifEmpty { demoTracks } }
         session.signed_in -> library.ifEmpty { recommendations }
         else -> emptyList()
     }
-    var screen by remember { mutableStateOf(Screen.Home) }
-    var history by remember { mutableStateOf<List<Screen>>(emptyList()) }
+    var screen by remember(session.generation, session.signed_in) { mutableStateOf(Screen.Home) }
+    var history by remember(session.generation, session.signed_in) { mutableStateOf<List<Screen>>(emptyList()) }
 
     LaunchedEffect(viewModel) { viewModel.start(sessionViewModel::refresh) }
     LaunchedEffect(sessionViewModel) { sessionViewModel.start() }
-    LaunchedEffect(session.signed_in) { if (session.signed_in) catalog.start() }
+    LaunchedEffect(viewModel, playbackKey) {
+        viewModel.bindSession(session)
+        boundPlaybackKey = playbackKey
+    }
+    LaunchedEffect(catalog, session.signed_in) { if (session.signed_in) catalog.start() }
     LaunchedEffect(session.signed_in, screen) {
         if (!session.signed_in && !catalog.isDemo && screen.requiresSession()) {
             screen = Screen.Profile
@@ -157,14 +182,22 @@ fun PrivateMusicApp(
                 ) { padding ->
                     Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
                         Box(Modifier.widthIn(max = 1180.dp).fillMaxSize()) {
-                            when (screen) {
+                            key(session.generation, session.signed_in) { when (screen) {
                                 Screen.Home -> HomeScreen(
                                     state = state,
                                     signedIn = session.signed_in || catalog.isDemo,
                                     tracks = tracks,
                                     libraryShown = library.isNotEmpty(),
-                                    error = playerError ?: catalogError,
-                                    onPlay = { viewModel.play(tracks, it) },
+                                    playerError = playerError,
+                                    libraryState = libraryState,
+                                    recommendationsState = recommendationsState,
+                                    downloadsState = downloadsState,
+                                    onLoadMore = catalog::loadMoreLibrary,
+                                    onLoadAll = catalog::loadAllLibrary,
+                                    onRefreshLibrary = catalog::refreshLibrary,
+                                    onRefreshRecommendations = catalog::refreshRecommendations,
+                                    onRefreshDownloads = catalog::refreshDownloads,
+                                    onPlay = viewModel::play,
                                     onDownload = catalog::download,
                                     onPlayNext = viewModel::playNext,
                                     onPlayLast = viewModel::playLast,
@@ -210,8 +243,18 @@ fun PrivateMusicApp(
                                     viewModel.playRadio(mix.source, mix.tracks, 0, mix.nextOffset)
                                 }
                                 Screen.Downloads -> DownloadsScreen(catalog, viewModel::playNext, viewModel::playLast, viewModel::play)
-                                Screen.Lyrics -> LyricsScreen(state.track, catalog, state.position, ::goBack, viewModel::seek, catalogApi, onPickLrc)
-                            }
+                                Screen.Lyrics -> {
+                                    val renderedTrack = state.track
+                                    val renderedIndex = state.queue_index
+                                    // A picker/line click belongs to its rendered track,
+                                    // never the track that happens to be current later.
+                                    key(renderedTrack?.key, renderedIndex) {
+                                        LyricsScreen(renderedTrack, catalog, state.position, ::goBack,
+                                            { seconds -> viewModel.seek(seconds, renderedTrack?.key, renderedIndex) },
+                                            catalogApi, onPickLrc)
+                                    }
+                                }
+                            } }
                         }
                     }
                 }
@@ -284,14 +327,23 @@ private fun MobileNavigation(screen: Screen, navigate: (Screen) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HomeScreen(
     state: PlayerState,
     signedIn: Boolean,
     tracks: List<Track>,
     libraryShown: Boolean,
-    error: String?,
-    onPlay: (Int) -> Unit,
+    playerError: String?,
+    libraryState: CatalogPageState<Track>,
+    recommendationsState: CatalogLoadState<List<Track>>,
+    downloadsState: CatalogLoadState<List<OfflineTrack>>,
+    onLoadMore: () -> Unit,
+    onLoadAll: () -> Unit,
+    onRefreshLibrary: () -> Unit,
+    onRefreshRecommendations: () -> Unit,
+    onRefreshDownloads: () -> Unit,
+    onPlay: (List<Track>, Int) -> Unit,
     onDownload: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
     onPlayLast: (Track) -> Unit,
@@ -300,6 +352,17 @@ private fun HomeScreen(
     onOpenProfile: () -> Unit,
     onOpenLibrary: () -> Unit,
 ) {
+    val libraryMode = signedIn && (libraryShown || libraryState.initialized && !libraryState.complete)
+    var query by remember { mutableStateOf("") }
+    var sort by remember { mutableStateOf(CollectionTrackSort.Original) }
+    var offlineOnly by remember { mutableStateOf(false) }
+    var sortMenu by remember { mutableStateOf(false) }
+    val downloadedKeys = remember(downloadsState.value) { downloadsState.value.mapTo(hashSetOf()) { it.track.key } }
+    val visible = remember(libraryMode, libraryState.items, tracks, query, sort, offlineOnly, downloadedKeys) {
+        if (libraryMode) visibleLibraryTracks(libraryState.items, query, sort, if (offlineOnly) downloadedKeys else null)
+        else tracks
+    }
+    val filtering = libraryMode && (query.isNotBlank() || offlineOnly)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val roomy = maxWidth >= 620.dp
         val gutter = if (roomy) 34.dp else 20.dp
@@ -330,23 +393,74 @@ private fun HomeScreen(
                 }
             }
             if (signedIn) item { TextButton(onOpenLibrary) { Text("Медиатека") } }
-            if (error != null) item { ErrorNotice(error) }
-            if (tracks.isNotEmpty()) {
+            if (playerError != null) item { ErrorNotice(playerError) }
+            if (signedIn && libraryState.error != null) item {
+                ErrorNotice(libraryState.error)
+                TextButton(if (libraryState.initialized && libraryState.nextOffset != null) onLoadMore else onRefreshLibrary) { Text("Повторить загрузку медиатеки") }
+            }
+            if (signedIn && libraryState.loading) item { Text("Загружаем медиатеку…", color = TextMuted) }
+            if (signedIn && !libraryMode && recommendationsState.error != null) item {
+                ErrorNotice(recommendationsState.error)
+                TextButton(onRefreshRecommendations) { Text("Повторить загрузку рекомендаций") }
+            }
+            if (signedIn && !libraryMode && recommendationsState.loading) item {
+                Text("Загружаем рекомендации…", color = TextMuted)
+            }
+            if (libraryMode) item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Моя музыка", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(query, { query = it }, label = { Text("Поиск в медиатеке") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box {
+                            OutlinedButton(onClick = { sortMenu = true }) { Text(sort.label) }
+                            DropdownMenu(sortMenu, { sortMenu = false }) {
+                                CollectionTrackSort.entries.forEach { option -> DropdownMenuItem(text = { Text(option.label) }, onClick = { sort = option; sortMenu = false }) }
+                            }
+                        }
+                        FilterChip(selected = offlineOnly, onClick = {
+                            offlineOnly = !offlineOnly
+                            if (offlineOnly && (!downloadsState.initialized || downloadsState.error != null)) onRefreshDownloads()
+                        }, label = { Text("Офлайн") })
+                    }
+                    if (offlineOnly && downloadsState.loading) Text("Проверяем локальные копии…", color = TextMuted)
+                    if (offlineOnly && downloadsState.error != null) {
+                        ErrorNotice(downloadsState.error)
+                        TextButton(onRefreshDownloads, enabled = !downloadsState.loading) { Text("Перепроверить загрузки") }
+                    }
+                    if (libraryState.nextOffset != null) {
+                        Text("${libraryState.items.size} из ${libraryState.total.coerceAtLeast(libraryState.items.size)} загружено. Поиск и сортировка пока по загруженной части.", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                        TextButton(onLoadAll, enabled = !libraryState.loading) { Text("Проверить оставшиеся страницы") }
+                    }
+                    if (filtering) Text("Найдено: ${visible.size}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (visible.isNotEmpty()) {
+                if (!libraryMode) {
                 item {
                     Text(
-                        if (libraryShown) "Моя музыка" else "Рекомендации",
+                        "Рекомендации",
                         Modifier.padding(top = 14.dp, bottom = 4.dp),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                itemsIndexed(tracks) { index, track ->
-                    TrackRow(track, state.track?.key == track.key, { onPlay(index) }) {
+                }
+                itemsIndexed(visible, key = { _, track -> track.key }) { index, track ->
+                    TrackRow(track, state.track?.key == track.key, { onPlay(visible, index) }) {
                         TrackActions(track, onPlayNext, onPlayLast, "Скачать трек", { onDownload(track) })
                     }
                 }
-            } else if (signedIn && error == null) {
+            } else if (libraryMode && filtering && libraryState.complete && (!offlineOnly || downloadsState.initialized && downloadsState.error == null && !downloadsState.loading)) {
+                item { EmptyState(MusicIcon.Note, "Нет подходящих треков", "Измените запрос или выключите фильтр офлайн.") }
+            } else if (signedIn && !libraryMode && libraryState.complete && recommendationsState.initialized && recommendationsState.error == null && !recommendationsState.loading) {
                 item { EmptyState(MusicIcon.Note, "Пока нет треков", "Открой поиск или выбери микс, чтобы начать слушать.") }
+            }
+            if (signedIn && libraryState.initialized && libraryState.nextOffset != null) item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Медиатека: загружено ${libraryState.items.size}, всего ${libraryState.total}", Modifier.weight(1f), color = TextMuted)
+                    TextButton(onClick = onLoadMore, enabled = !libraryState.loading) { Text("Ещё") }
+                }
             }
         }
     }

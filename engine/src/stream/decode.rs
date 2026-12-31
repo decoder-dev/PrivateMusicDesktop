@@ -110,16 +110,24 @@ impl Decoder {
 
     /// Перемещает поток на `seconds`. Блокируется, пока загрузка продолжается.
     pub fn seek(&mut self, seconds: f64) -> Result<()> {
+        self.seek_for_playback(seconds, false).map(|_| ())
+    }
+
+    /// False means the requested position is genuinely past the end of the stream, and only
+    /// when the reported duration may have rounded up. Network/format failures remain errors.
+    pub(crate) fn seek_for_playback(&mut self, seconds: f64, allow_eof: bool) -> Result<bool> {
         let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
-        let seeked = self
-            .format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time { time: Time::from(seconds), track_id: Some(self.track_id) },
-            )
-            .map_err(stream_error)?;
+        let seeked = match self.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time { time: Time::from(seconds), track_id: Some(self.track_id) },
+        ) {
+            Ok(seeked) => seeked,
+            Err(SymError::SeekError(symphonia::core::errors::SeekErrorKind::OutOfRange)) if allow_eof => return Ok(false),
+            Err(SymError::IoError(io)) if allow_eof && io.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(stream_error(error)),
+        };
         self.decoder.reset();
         self.skip_frames = seeked.required_ts.saturating_sub(seeked.actual_ts);
-        Ok(())
+        Ok(true)
     }
 }

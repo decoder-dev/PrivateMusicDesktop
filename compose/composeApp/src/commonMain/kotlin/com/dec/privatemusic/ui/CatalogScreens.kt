@@ -107,7 +107,6 @@ fun ProfileScreen(
 private fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Unit) {
     var token by remember { mutableStateOf("") }
     var cookie by remember { mutableStateOf("") }
-    var userId by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -125,7 +124,7 @@ private fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Un
                     cookie, { cookie = it }, label = { Text("Cookie сессии") },
                     singleLine = true, enabled = !busy, visualTransformation = PasswordVisualTransformation(),
                 )
-                OutlinedTextField(userId, { userId = it }, label = { Text("ID пользователя (необязательно)") }, singleLine = true, enabled = !busy)
+                Text("Профиль определяется по ответу VK, а не по введённому ID.", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                 if (error) ErrorNotice("Подключить сессию не удалось.")
             }
         },
@@ -135,7 +134,7 @@ private fun SessionLoginDialog(onDismiss: () -> Unit, onSessionChanged: () -> Un
                 onClick = {
                     val session = Session(
                         access_token = token.trim(),
-                        user_id = userId.trim().toLongOrNull(),
+                        user_id = null,
                         api_user_agent = "KateMobileAndroid/56 lite-460 (Android 4.4.2; SDK 19; x86; unknown Android SDK built for x86; ru)",
                         refresh_cookie = cookie.trim(),
                         web_user_agent = "Mozilla/5.0",
@@ -164,20 +163,19 @@ fun SearchScreen(
     onPlayLast: ((Track) -> Unit)? = null,
     onPlay: (List<Track>, Int) -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
-    var submitted by remember { mutableStateOf("") }
-    val tracks by catalog.searchResults.collectAsState()
-    val searching by catalog.searching.collectAsState()
-    val error by catalog.error.collectAsState()
+    val page by catalog.searchState.collectAsState()
+    var query by remember(catalog) { mutableStateOf(page.query) }
+    val tracks = page.items
     val focus = LocalFocusManager.current
     fun submit() {
-        submitted = query.trim()
         focus.clearFocus()
-        catalog.search(submitted)
+        catalog.search(query)
     }
 
-    LaunchedEffect(catalog) { catalog.search("") }
-    CatalogColumn("Поиск", error) {
+    LaunchedEffect(catalog) {
+        if (!page.initialized && !page.loading && page.error == null) catalog.search("")
+    }
+    CatalogColumn("Поиск", page.error) {
         item {
             OutlinedTextField(
                 value = query,
@@ -191,31 +189,40 @@ fun SearchScreen(
                 keyboardActions = KeyboardActions(onSearch = { submit() }),
             )
         }
-        if (searching) {
-            item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        } else if (tracks.isNotEmpty()) {
+        if (page.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        if (tracks.isNotEmpty()) item {
+            Text(if (page.query.isBlank()) "Рекомендации" else "Результаты: ${page.query}",
+                Modifier.padding(top = 10.dp), style = MaterialTheme.typography.titleLarge)
+        } else if (page.complete && !page.loading) {
             item {
-                Text(if (submitted.isBlank()) "Рекомендации" else "Результаты", Modifier.padding(top = 10.dp),
-                    style = MaterialTheme.typography.titleLarge)
+                if (page.query.isBlank()) EmptyState(MusicIcon.Note, "Пока нет рекомендаций", "Начни поиск по названию или исполнителю.")
+                else EmptyState(MusicIcon.Search, "Совпадений нет", "Попробуй другой запрос.")
             }
-        } else if (error == null && submitted.isNotBlank()) {
-            item { EmptyState(MusicIcon.Search, "Совпадений нет", "Попробуй другой запрос.") }
         }
-        itemsIndexed(tracks) { index, track ->
+        itemsIndexed(tracks, key = { _, track -> track.key }) { index, track ->
             TrackRow(track, active = false, onClick = { onPlay(tracks, index) }) {
                 TrackActions(track, onPlayNext, onPlayLast, "Скачать трек", { catalog.download(track) })
             }
+        }
+        if (!page.loading && page.nextOffset != null && (page.initialized || page.error != null)) item {
+            TextButton(catalog::loadMoreSearch) { Text(if (page.error != null) "Повторить" else "Загрузить ещё") }
         }
     }
 }
 
 @Composable
 fun MixesScreen(catalog: CatalogViewModel, onOpenAlbum: ((Album) -> Unit)? = null, onPlayMix: (MixLaunch) -> Unit) {
-    val mixes by catalog.mixes.collectAsState()
-    val releases by catalog.releases.collectAsState()
-    val loading by catalog.loading.collectAsState()
-    val error by catalog.error.collectAsState()
-    LaunchedEffect(catalog) { catalog.refreshMixes() }
+    val mixState by catalog.mixesState.collectAsState()
+    val releaseState by catalog.releasesState.collectAsState()
+    val launchState by catalog.mixLaunchState.collectAsState()
+    val mixes = mixState.value
+    val releases = releaseState.value
+    val loading = launchState.loading
+    LaunchedEffect(catalog) {
+        if (!mixState.initialized && !mixState.loading && mixState.error == null) catalog.refreshMixes()
+        if (!releaseState.initialized && !releaseState.loading && releaseState.error == null) catalog.refreshReleases()
+    }
+    DisposableEffect(catalog) { onDispose { catalog.cancelMixLaunch() } }
 
     LazyVerticalGrid(
         columns = GridCells.Adaptive(148.dp),
@@ -225,13 +232,30 @@ fun MixesScreen(catalog: CatalogViewModel, onOpenAlbum: ((Album) -> Unit)? = nul
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) { PageTitle("Миксы", Modifier.padding(bottom = 6.dp)) }
-        if (error != null) item(span = { GridItemSpan(maxLineSpan) }) { error?.let { ErrorNotice(it) } }
-        if (loading) item(span = { GridItemSpan(maxLineSpan) }) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        launchState.error?.let { message -> item(span = { GridItemSpan(maxLineSpan) }) { ErrorNotice(message) } }
+        if (mixState.loading || loading) item(span = { GridItemSpan(maxLineSpan) }) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        mixState.error?.let { message ->
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column { ErrorNotice(message); TextButton(catalog::refreshMixes) { Text("Повторить загрузку миксов") } }
+            }
+        }
+        if (mixState.initialized && !mixState.loading && mixState.error == null && mixes.isEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) { Text("Доступных миксов пока нет", color = TextMuted) }
+        }
         items(mixes) { mix ->
             CatalogTile(
                 mix.title, mix.subtitle, mix.artwork_url, mix.id,
                 onClick = if (loading) null else { { catalog.playMix(mix, onPlayMix) } },
             )
+        }
+        if (releaseState.loading) item(span = { GridItemSpan(maxLineSpan) }) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        releaseState.error?.let { message ->
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column { ErrorNotice(message); TextButton(catalog::refreshReleases) { Text("Повторить загрузку релизов") } }
+            }
+        }
+        if (releaseState.initialized && !releaseState.loading && releaseState.error == null && releases.isEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) { Text("Новых релизов пока нет", color = TextMuted) }
         }
         if (releases.isNotEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -280,13 +304,16 @@ fun DownloadsScreen(
     onPlayLast: ((Track) -> Unit)? = null,
     onPlay: (List<Track>, Int) -> Unit,
 ) {
-    val downloads by catalog.downloads.collectAsState()
-    val error by catalog.error.collectAsState()
+    val downloadsState by catalog.downloadsState.collectAsState()
+    val downloads = downloadsState.value
+    val error = downloadsState.error
     val tracks = remember(downloads) { downloads.map { it.track } }
     var pendingDelete by remember { mutableStateOf<Track?>(null) }
     LaunchedEffect(catalog) { catalog.refreshDownloads() }
     CatalogColumn("Загрузки", error) {
-        if (tracks.isEmpty()) {
+        if (downloadsState.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        if (error != null && !downloadsState.loading) item { TextButton(catalog::refreshDownloads) { Text("Обновить список") } }
+        if (downloadsState.initialized && !downloadsState.loading && error == null && tracks.isEmpty()) {
             item { EmptyState(MusicIcon.Download, "Загрузок пока нет", "Сохрани трек, чтобы слушать его без интернета.") }
         }
         itemsIndexed(tracks) { index, track ->
@@ -334,7 +361,7 @@ fun LyricsScreen(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val shift = currentResult?.offset ?: 0.0
-    LaunchedEffect(track?.key) { if (track != null) catalog.lyrics(track) }
+    LaunchedEffect(catalog, track?.key) { if (track != null) catalog.lyrics(track) }
     fun modify(action: () -> Unit) {
         val target = track ?: return
         busy = true

@@ -142,6 +142,7 @@ internal fun EqualizerScreen(viewModel: PlayerViewModel, onBack: () -> Unit) {
 internal fun SleepTimerDialog(
     timer: SleepTimer,
     onDismiss: () -> Unit,
+    onExtend: (() -> Unit)? = null,
     onSet: (Long?, Boolean) -> Unit,
 ) {
     AlertDialog(
@@ -160,6 +161,9 @@ internal fun SleepTimerDialog(
                     TextButton({ onSet(minutes * 60, false) }) { Text("Через $minutes мин") }
                 }
                 TextButton({ onSet(null, true) }) { Text("В конце трека") }
+                if (onExtend != null && !timer.end_of_track && (timer.remaining ?: 0L) in 1 until 86_400L) {
+                    TextButton(onExtend) { Text("Продлить на 15 мин") }
+                }
                 if (timer.active) {
                     TextButton({ onSet(null, false) }) { Text("Выключить таймер") }
                 }

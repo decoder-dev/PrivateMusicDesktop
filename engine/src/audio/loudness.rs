@@ -151,13 +151,7 @@ impl Normalizer {
         start: f64,
     ) -> Self {
         let cached = path.as_ref().and_then(|path| {
-            if std::fs::metadata(path).ok()?.len() > 1024 {
-                return None;
-            }
-            let bytes = std::fs::read(path).ok()?;
-            if bytes.len() > 1024 {
-                return None;
-            }
+            let bytes = crate::store::disk::read_regular_bounded(path, 1024).ok()?;
             let entry: Entry = serde_json::from_slice(&bytes).ok()?;
             (entry.version == 1
                 && (entry.duration - duration).abs() < 0.1
@@ -183,12 +177,14 @@ impl Normalizer {
         self.complete = false;
     }
     pub fn process(&mut self, samples: &mut [f32]) {
-        self.meter.push(samples);
-        if self.cached.is_none()
-            && self.meter.frames.saturating_sub(self.update_frames) >= self.rate as usize
-        {
-            self.target = self.meter.gain().unwrap_or(1.0);
-            self.update_frames = self.meter.frames;
+        // A validated complete analysis already supplies the gain. Do not K-weight and
+        // retain energy windows for the whole song on every repeat listen.
+        if self.cached.is_none() {
+            self.meter.push(samples);
+            if self.meter.frames.saturating_sub(self.update_frames) >= self.rate as usize {
+                self.target = self.meter.gain().unwrap_or(1.0);
+                self.update_frames = self.meter.frames;
+            }
         }
         let target = self.target;
         for frame in samples.chunks_exact_mut(self.channels) {
@@ -222,22 +218,8 @@ impl Normalizer {
         }) else {
             return;
         };
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temporary = path.with_extension(format!(
-            "{}-{}.tmp",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        if std::fs::write(&temporary, bytes).is_err() {
-            return;
-        }
-        // Это восстанавливаемый кэш анализа; Windows не заменяет существующий файл через rename.
-        if std::fs::rename(&temporary, path).is_err() {
-            let _ = std::fs::remove_file(path);
-            if std::fs::rename(&temporary, path).is_err() {
-                let _ = std::fs::remove_file(temporary);
-            }
-        }
+        // A failed cache replacement is harmless; preserve the previous analyzed entry.
+        let _ = crate::store::disk::write_atomic(path, &bytes);
     }
 }
 
@@ -249,6 +231,18 @@ mod tests {
             .map(|i| (i as f32 * 2.0 * std::f32::consts::PI * 1000.0 / 48000.0).sin() * amplitude)
             .collect()
     }
+    #[test]
+    fn cached_normalization_uses_gain_without_reanalyzing_each_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("entry.json");
+        std::fs::write(&path, br#"{"version":1,"duration":2.0,"gain":0.5}"#).unwrap();
+        let mut normalizer = Normalizer::new(48000, 1, Some(path), 2.0, 0.0);
+        let mut samples = [0.25; 64];
+        normalizer.process(&mut samples);
+        assert!(samples.iter().all(|x| (*x - 0.125).abs() < 0.0001));
+        assert_eq!(normalizer.meter.frames, 0);
+    }
+
     #[test]
     fn level_is_independent_of_source_amplitude() {
         let mut quiet = Meter::new(48000, 1);

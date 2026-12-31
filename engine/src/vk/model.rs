@@ -100,14 +100,14 @@ impl Album {
         self.artists.iter().map(|a| a.name.as_str())
     }
 
-    /// Предпочитает то, что `other` знает о доступе. `access_key` действителен только для своего
-    /// собственного `owner_id` + `id`, поэтому другой альбом, имеющий ключ, полностью заменяет локатор
-    /// вместо того, чтобы привязывать свой ключ к устаревшему идентификатору.
+    /// Metadata and access keys belong only to the same owner + album id.
     pub fn merging_access_metadata(&self, other: &Album) -> Album {
-        let use_other = other.id() != self.id() && other.usable_access_key().is_some();
+        if self.owner_id != other.owner_id || self.album_id != other.album_id {
+            return self.clone();
+        }
         Album {
-            album_id: if use_other { other.album_id } else { self.album_id },
-            owner_id: if use_other { other.owner_id } else { self.owner_id },
+            album_id: self.album_id,
+            owner_id: self.owner_id,
             title: if is_usable_title(&self.title) { self.title.clone() } else { other.title.clone() },
             description: self.description.clone().or_else(|| other.description.clone()),
             count: if other.count > 0 { other.count } else { self.count },
@@ -213,6 +213,16 @@ pub(crate) fn int(value: &Value) -> Option<i64> {
     }
 }
 
+/// Protocol codes and mutation receipts must not silently round a fraction
+/// or saturate an out-of-range value to a different identifier.
+pub(crate) fn exact_int(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.trim().parse().ok())
+}
+
+pub(crate) fn count_u32(value: &Value) -> Option<u32> {
+    int(value).map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
+}
+
 fn text(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_string)
 }
@@ -265,7 +275,7 @@ pub fn parse_track(object: &Value, user_id: Option<i64>) -> Option<Track> {
         artist,
         album_title: text(object.get("album_title"))
             .or_else(|| text(object.get("album").and_then(|a| a.get("title")))),
-        duration: object.get("duration").and_then(int).unwrap_or(0).max(0) as u32,
+        duration: object.get("duration").and_then(count_u32).unwrap_or(0),
         stream_url,
         artwork_url: track_artwork(object),
         access_key: text(object.get("access_key")),
@@ -482,7 +492,7 @@ pub fn parse_album(object: &Value) -> Option<Album> {
         owner_id,
         title: text(object.get("title")).map(|t| t.trim().to_string()).unwrap_or_default(),
         description: text(object.get("description")).filter(|d| !d.is_empty()),
-        count: object.get("count").or_else(|| object.get("size")).and_then(int).unwrap_or(0).max(0) as u32,
+        count: object.get("count").or_else(|| object.get("size")).and_then(count_u32).unwrap_or(0),
         artwork_url: album_artwork(object),
         access_key: text(object.get("access_key")).filter(|k| !k.trim().is_empty()),
         artists,
@@ -545,7 +555,7 @@ pub fn parse_playlist(object: &Value) -> Option<Playlist> {
         // Плейлист без названия по-прежнему остается плейлистом.
         title: text(object.get("title")).unwrap_or_else(|| "Playlist".to_string()),
         description: text(object.get("description")).filter(|d| !d.is_empty()),
-        count: object.get("count").and_then(int).unwrap_or(0).max(0) as u32,
+        count: object.get("count").and_then(count_u32).unwrap_or(0),
         artwork_url: artwork,
         access_key: text(object.get("access_key")),
     })
@@ -553,7 +563,7 @@ pub fn parse_playlist(object: &Value) -> Option<Playlist> {
 
 pub fn parse_profile(object: &Value) -> Option<Profile> {
     Some(Profile {
-        id: int(object.get("id")?)?,
+        id: exact_int(object.get("id")?).filter(|id| *id > 0)?,
         first_name: text(object.get("first_name"))?,
         last_name: text(object.get("last_name")).unwrap_or_default(),
         photo_url: text(object.get("photo_200")).and_then(|u| unmask::secure_remote_url(&u)),
@@ -663,15 +673,17 @@ mod tests {
     }
 
     #[test]
-    fn merging_access_metadata_moves_the_locator_only_with_a_key() {
+    fn merging_metadata_never_changes_the_locator() {
         let mine = parse_album(&json!({"id": 1, "owner_id": -2, "title": "unnamed", "main_artists": [{"name": "A", "id": "1"}]})).unwrap();
         let keyed = parse_album(&json!({"id": 9, "owner_id": -3, "title": "Real", "access_key": "k", "count": 4})).unwrap();
-        let merged = mine.merging_access_metadata(&keyed);
-        assert_eq!((merged.id(), merged.title.as_str(), merged.count), ("-3_9".into(), "Real", 4));
+        let mismatch = mine.merging_access_metadata(&keyed);
+        assert_eq!(mismatch.id(), mine.id());
+        assert_eq!(mismatch.access_key, None);
+        let matching = Album { owner_id: mine.owner_id, album_id: mine.album_id, ..keyed };
+        let merged = mine.merging_access_metadata(&matching);
+        assert_eq!((merged.id(), merged.title.as_str(), merged.count), (mine.id(), "Real", 4));
         assert_eq!(merged.access_key.as_deref(), Some("k"));
         assert_eq!(merged.artists[0].name, "A");
-        let keyless = Album { access_key: None, ..keyed };
-        assert_eq!(mine.merging_access_metadata(&keyless).id(), "-2_1");
     }
 
     #[test]

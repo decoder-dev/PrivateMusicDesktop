@@ -28,6 +28,13 @@ interface PlayerApi {
     fun setSleepTimer(seconds: Long?, endOfTrack: Boolean)
     fun setVisualizer(on: Boolean)
     fun audioPreferences(): AudioPreferences
+    fun soundPresets(): List<SoundPreset>
+    fun saveSoundPreset(name: String)
+    fun applySoundPreset(id: Long)
+    fun renameSoundPreset(id: Long, name: String)
+    fun deleteSoundPreset(id: Long)
+    fun exportSoundPreset(id: Long): String
+    fun importSoundPreset(document: String)
     fun setTransitions(prefetch: Boolean, gapless: Boolean, crossfadeSeconds: Double)
     fun setNormalization(on: Boolean)
     fun setPlaybackPreferences(highQuality: Boolean? = null, advanceOnError: Boolean? = null)
