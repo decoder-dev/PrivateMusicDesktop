@@ -181,7 +181,7 @@ internal fun TasteScreen(api: CatalogApi, titles: Map<String, String>, onBack: (
             item {
                 var novelty by remember(value.novelty) { mutableFloatStateOf(value.novelty.toFloat()) }
                 Text("${novelty.roundToInt()}% новой музыки", style = MaterialTheme.typography.titleLarge)
-                Slider(novelty, { novelty = it }, Modifier.fillMaxWidth().semantics { contentDescription = "Доля новой музыки" },
+                MusicSlider(novelty, { novelty = it }, Modifier.fillMaxWidth().semantics { contentDescription = "Доля новой музыки" },
                     enabled = !saving, valueRange = 0f..100f, steps = 9, onValueChangeFinished = {
                         save { it.copy(novelty = novelty.roundToInt()) }
                     })

@@ -4,6 +4,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,9 +18,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Typography
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,32 +47,69 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 
-internal val AppBackground = Color(0xFF101517)
-internal val Panel = Color(0xFF171E21)
-internal val RaisedPanel = Color(0xFF20292D)
-internal val SelectedPanel = Color(0xFF24362D)
-internal val TextStrong = Color(0xFFF2F7F4)
-internal val TextMuted = Color(0xFFA7B7B6)
-internal val Highlight = Color(0xFFB8EB99)
-internal val Border = Color(0xFF37464B)
+// A restrained, neutral music-first palette. Private Music keeps its own green
+// accent and glyphs; album artwork supplies colour rather than every UI panel.
+internal val AppBackground = Color(0xFF101010)
+internal val Panel = Color(0xFF181818)
+internal val RaisedPanel = Color(0xFF252525)
+internal val SelectedPanel = Color(0xFF263D30)
+internal val TextStrong = Color(0xFFF7F7F7)
+internal val TextMuted = Color(0xFFB5B5B5)
+internal val Highlight = Color(0xFF70E49A)
+internal val Border = Color(0xFF414141)
+internal val ShellBackground = Color(0xFF090909)
+
+private val MusicTypography = Typography(
+    headlineLarge = TextStyle(fontWeight = FontWeight.Bold, fontSize = 32.sp, lineHeight = 38.sp, letterSpacing = (-0.8).sp),
+    headlineMedium = TextStyle(fontWeight = FontWeight.Bold, fontSize = 27.sp, lineHeight = 33.sp, letterSpacing = (-0.5).sp),
+    headlineSmall = TextStyle(fontWeight = FontWeight.Bold, fontSize = 23.sp, lineHeight = 29.sp, letterSpacing = (-0.3).sp),
+    titleLarge = TextStyle(fontWeight = FontWeight.Bold, fontSize = 21.sp, lineHeight = 27.sp),
+    titleMedium = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 22.sp),
+    titleSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 15.sp, lineHeight = 20.sp),
+    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp),
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
+    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 17.sp),
+    labelLarge = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 18.sp),
+    labelMedium = TextStyle(fontWeight = FontWeight.Medium, fontSize = 12.sp, lineHeight = 16.sp),
+    labelSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 11.sp, lineHeight = 15.sp),
+)
+private val MusicShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp), small = RoundedCornerShape(6.dp),
+    medium = RoundedCornerShape(10.dp), large = RoundedCornerShape(14.dp),
+    extraLarge = RoundedCornerShape(20.dp),
+)
 
 private val MusicColors = darkColorScheme(
     primary = Highlight,
-    onPrimary = Color(0xFF162412),
+    onPrimary = Color(0xFF092411),
     primaryContainer = SelectedPanel,
     onPrimaryContainer = Highlight,
-    secondary = Color(0xFF91CFC0),
+    secondary = Color(0xFFACCAB6),
+    onSecondary = Color(0xFF14251B),
+    secondaryContainer = RaisedPanel,
+    onSecondaryContainer = TextStrong,
+    tertiary = Highlight,
+    onTertiary = Color(0xFF092411),
+    tertiaryContainer = SelectedPanel,
+    onTertiaryContainer = Highlight,
+    surfaceTint = Highlight,
     background = AppBackground,
     onBackground = TextStrong,
     surface = Panel,
     onSurface = TextStrong,
     surfaceVariant = RaisedPanel,
     onSurfaceVariant = TextMuted,
+    surfaceContainerLowest = ShellBackground,
+    surfaceContainerLow = AppBackground,
     surfaceContainer = Panel,
     surfaceContainerHigh = RaisedPanel,
+    surfaceContainerHighest = RaisedPanel,
     outline = Border,
     outlineVariant = Border,
     error = Color(0xFFFFB4A8),
@@ -67,7 +117,7 @@ private val MusicColors = darkColorScheme(
 
 @Composable
 internal fun MusicTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = MusicColors, content = content)
+    MaterialTheme(colorScheme = MusicColors, typography = MusicTypography, shapes = MusicShapes, content = content)
 }
 
 @Composable
@@ -83,12 +133,13 @@ internal fun PageTitle(title: String, modifier: Modifier = Modifier) {
 @Composable
 internal fun EmptyState(icon: MusicIcon, title: String, detail: String) {
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Panel).padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Panel).padding(horizontal = 24.dp, vertical = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Glyph(icon, Modifier.size(28.dp), Highlight)
-        Text(title, style = MaterialTheme.typography.titleLarge)
-        Text(detail, style = MaterialTheme.typography.bodyMedium, color = TextMuted)
+        Text(title, style = MaterialTheme.typography.titleLarge, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        Text(detail, style = MaterialTheme.typography.bodyMedium, color = TextMuted, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
     }
 }
 
@@ -110,18 +161,22 @@ private val CoverColors = listOf(
     Color(0xFF4E472F) to Color(0xFF2A281C),
 )
 
+/** Stable per-track tint, including offline files without artwork; no network or image extraction. */
+internal fun playerBackdrop(key: String): Color =
+    CoverColors[(key.hashCode() and Int.MAX_VALUE) % CoverColors.size].first
+
 @Composable
 internal fun CoverArt(
     modifier: Modifier = Modifier,
     artwork: String? = null,
     key: String = "",
-    radius: Int = 14,
+    radius: Int = 8,
 ) {
     val (light, dark) = CoverColors[(key.hashCode() and Int.MAX_VALUE) % CoverColors.size]
     val shape = RoundedCornerShape(radius.dp)
     BoxWithConstraints(
         modifier.clip(shape).background(Brush.linearGradient(listOf(light, dark)))
-            .border(1.dp, Color.White.copy(alpha = 0.10f), shape),
+            .border(1.dp, Color.White.copy(alpha = 0.06f), shape),
         contentAlignment = Alignment.Center,
     ) {
         Glyph(MusicIcon.Note, Modifier.size(minOf(maxWidth, maxHeight) * 0.42f), TextStrong.copy(alpha = 0.72f))
@@ -134,6 +189,64 @@ internal fun CoverArt(
             )
         }
     }
+}
+
+/**
+ * A consistent music control painted over the platform Slider. Discrete steps,
+ * accessible range actions, keyboard focus and the caller's commit semantics
+ * remain native. Bipolar sound controls highlight the distance from zero.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MusicSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier,
+    onValueChangeFinished: () -> Unit,
+    enabled: Boolean = true,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    activeColor: Color = Highlight,
+    neutralValue: Float? = null,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val dragged by interaction.collectIsDraggedAsState()
+    val paint = if (enabled) activeColor else TextMuted.copy(alpha = 0.48f)
+    val span = valueRange.endInclusive - valueRange.start
+    fun fraction(v: Float) = ((v - valueRange.start) / span).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        onValueChangeFinished = onValueChangeFinished,
+        modifier = modifier,
+        enabled = enabled,
+        valueRange = valueRange,
+        steps = steps,
+        interactionSource = interaction,
+        colors = SliderDefaults.colors(activeTrackColor = paint, inactiveTrackColor = Border, thumbColor = TextStrong),
+        thumb = {
+            Box(Modifier.size(12.dp).clip(CircleShape).background(
+                if (!enabled) TextMuted else if (focused || dragged) Highlight else TextStrong))
+        },
+        track = { slider ->
+            val selected = fraction(slider.value)
+            val origin = neutralValue?.let { fraction(it) } ?: 0f
+            Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+                val corner = CornerRadius(size.height / 2f)
+                drawRoundRect(Border, cornerRadius = corner)
+                val from = minOf(origin, selected)
+                val to = maxOf(origin, selected)
+                val left = if (layoutDirection == LayoutDirection.Ltr) from else (1f - to)
+                if (to > from) drawRoundRect(paint, topLeft = Offset(left * size.width, 0f),
+                    size = Size((to - from) * size.width, size.height), cornerRadius = corner)
+                if (neutralValue != null) {
+                    val pivot = if (layoutDirection == LayoutDirection.Ltr) origin else 1f - origin
+                    drawCircle(TextMuted, radius = 1.4.dp.toPx(), center = Offset(size.width * pivot, size.height / 2f))
+                }
+            }
+        },
+    )
 }
 
 internal enum class MusicIcon {

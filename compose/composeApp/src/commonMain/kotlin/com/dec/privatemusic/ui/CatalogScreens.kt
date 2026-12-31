@@ -11,6 +11,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -20,6 +22,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import coil3.compose.AsyncImage
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
@@ -51,15 +55,24 @@ fun ProfileScreen(
     CatalogColumn("Профиль") {
         item {
             Column(
-                Modifier.widthIn(max = 620.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                    .background(Panel).padding(24.dp),
+                Modifier.widthIn(max = 620.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(Brush.verticalGradient(listOf(SelectedPanel, Panel))).padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Box(
-                    Modifier.size(58.dp).clip(RoundedCornerShape(19.dp)).background(SelectedPanel),
+                    Modifier.size(72.dp).clip(CircleShape).background(RaisedPanel),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Glyph(if (session.signed_in) MusicIcon.Check else MusicIcon.Profile, Modifier.size(28.dp), Highlight)
+                    val initials = listOf(session.profile?.first_name, session.profile?.last_name)
+                        .mapNotNull { it?.trim()?.firstOrNull()?.uppercaseChar()?.toString() }.joinToString("")
+                    if (session.signed_in && initials.isNotBlank()) {
+                        Text(initials, style = MaterialTheme.typography.headlineMedium, color = Highlight)
+                    } else Glyph(MusicIcon.Profile, Modifier.size(28.dp), Highlight)
+                    val photo = session.profile?.photo_url
+                    if (session.signed_in && photo?.startsWith("https://", ignoreCase = true) == true) {
+                        AsyncImage(model = photo, contentDescription = null,
+                            modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+                    }
                 }
                 val name = listOf(session.profile?.first_name, session.profile?.last_name)
                     .filterNotNull().filter { it.isNotBlank() }.joinToString(" ")
@@ -183,7 +196,8 @@ fun SearchScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Трек или исполнитель") },
-                shape = RoundedCornerShape(17.dp),
+                shape = RoundedCornerShape(9.dp),
+                leadingIcon = { Glyph(MusicIcon.Search, Modifier.size(22.dp), TextMuted) },
                 trailingIcon = { TextButton(onClick = ::submit) { Text("Найти") } },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { submit() }),
@@ -225,7 +239,7 @@ fun MixesScreen(catalog: CatalogViewModel, onOpenAlbum: ((Album) -> Unit)? = nul
     DisposableEffect(catalog) { onDispose { catalog.cancelMixLaunch() } }
 
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(148.dp),
+        columns = GridCells.Adaptive(156.dp),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(20.dp, 24.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -271,22 +285,22 @@ fun MixesScreen(catalog: CatalogViewModel, onOpenAlbum: ((Album) -> Unit)? = nul
 
 @Composable
 private fun CatalogTile(title: String, detail: String, artwork: String?, key: String, opensDetails: Boolean = false, onClick: (() -> Unit)? = null) {
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(8.dp)
     Column(
         Modifier.fillMaxWidth().clip(shape).background(Panel)
             .then(if (onClick == null) Modifier else Modifier.clickable(onClickLabel = if (opensDetails) "Открыть альбом" else "Воспроизвести", onClick = onClick))
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(Modifier.fillMaxWidth().aspectRatio(1.45f)) {
-            CoverArt(Modifier.matchParentSize(), artwork, key, radius = 11)
+        Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
+            CoverArt(Modifier.matchParentSize(), artwork, key, radius = 6)
             if (onClick != null) {
                 Box(
-                    Modifier.align(Alignment.BottomEnd).padding(7.dp).size(32.dp)
-                        .clip(RoundedCornerShape(10.dp)).background(Highlight),
+                    Modifier.align(Alignment.BottomEnd).padding(8.dp).size(40.dp)
+                        .clip(CircleShape).background(Highlight),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Glyph(if (opensDetails) MusicIcon.Expand else MusicIcon.Play, Modifier.size(16.dp), MaterialTheme.colorScheme.onPrimary)
+                    Glyph(if (opensDetails) MusicIcon.Expand else MusicIcon.Play, Modifier.size(20.dp), MaterialTheme.colorScheme.onPrimary)
                 }
             }
         }
@@ -443,12 +457,12 @@ fun LyricsScreen(
             itemsIndexed(lines) { index, line ->
                 Text(
                     line.text,
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp))
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
                         .background(if (index == currentLine) SelectedPanel else AppBackground)
                         .then(if (onSeek == null) Modifier else Modifier.clickable(onClickLabel = "Перейти к строке") { onSeek((line.time + shift).coerceAtLeast(0.0)) })
-                        .padding(12.dp),
-                    color = if (index == currentLine) Highlight else TextMuted,
-                    style = MaterialTheme.typography.titleMedium,
+                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                    color = if (index == currentLine) TextStrong else TextMuted,
+                    style = if (index == currentLine) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleLarge,
                 )
             }
             if (lyrics != null && lines.isEmpty()) {
@@ -470,10 +484,10 @@ internal fun CatalogColumn(
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(gutter, 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             item {
-                Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (onBack != null) GlyphButton(MusicIcon.Back, "Назад", onBack)
                     PageTitle(title)
                 }

@@ -18,8 +18,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -51,7 +49,7 @@ import com.dec.privatemusic.player.supportsLongFormSkip
 import com.dec.privatemusic.player.togglePauses
 import kotlinx.coroutines.delay
 
-private val PlayerShape = RoundedCornerShape(20.dp)
+private val PlayerShape = RoundedCornerShape(9.dp)
 
 @Composable
 internal fun MiniPlayer(
@@ -63,54 +61,81 @@ internal fun MiniPlayer(
     onPrevious: () -> Unit,
     onQueue: () -> Unit,
     onVolume: (Float) -> Unit,
+    onSeek: (Double) -> Unit,
+    onShuffle: () -> Unit,
+    onRepeat: () -> Unit,
 ) {
     val track = state.track ?: return
-    val open by rememberUpdatedState(onOpen)
-    val progress = if (state.duration.isFinite() && state.duration > 0.0 && state.position.isFinite()) (state.position / state.duration).toFloat().coerceIn(0f, 1f) else 0f
+    val progress = if (state.duration.isFinite() && state.duration > 0.0 && state.position.isFinite())
+        (state.position / state.duration).toFloat().coerceIn(0f, 1f) else 0f
+    if (roomForControls) {
+        Row(
+            Modifier.fillMaxWidth().background(ShellBackground).padding(horizontal = 16.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            MiniTrackIdentity(track, onOpen, Modifier.weight(0.9f), coverSize = 56)
+            Column(Modifier.weight(1.7f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    GlyphButton(MusicIcon.Shuffle, if (state.shuffle) "Выключить перемешивание" else "Перемешать",
+                        onShuffle, active = state.shuffle)
+                    GlyphButton(MusicIcon.Previous, "Предыдущий трек", onPrevious)
+                    PlayButton(state, onToggle, compact = true, neutral = true)
+                    GlyphButton(MusicIcon.Next, "Следующий трек", onNext, enabled = state.can_next)
+                    GlyphButton(if (state.repeat == "one") MusicIcon.RepeatOne else MusicIcon.Repeat,
+                        when (state.repeat) { "one" -> "Повтор трека"; "all" -> "Повтор очереди"; else -> "Повтор выключен" },
+                        onRepeat, active = state.repeat != "off")
+                }
+                key(track.key, state.queue_index) { PositionControl(state, onSeek, inline = true) }
+            }
+            Row(Modifier.weight(0.75f), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End) {
+                GlyphButton(MusicIcon.Queue, "Очередь", onQueue)
+                Glyph(MusicIcon.Volume, Modifier.size(18.dp), TextMuted)
+                VolumeControl(state.volume, onVolume, Modifier.widthIn(max = 112.dp).weight(1f)
+                    .semantics { contentDescription = "Громкость" })
+            }
+        }
+        return
+    }
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp)
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
             .clip(PlayerShape).background(RaisedPanel),
     ) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 9.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(
-                Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
-                    .pointerInput(Unit) {
-                        val threshold = 32.dp.toPx()
-                        var dragged = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = { dragged = 0f },
-                            onDragEnd = { if (dragged < -threshold) open() },
-                            onVerticalDrag = { _, amount -> dragged += amount },
-                        )
-                    }
-                    .clickable(onClickLabel = "Открыть плеер", onClick = onOpen)
-                    .padding(vertical = 3.dp, horizontal = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                CoverArt(Modifier.size(42.dp), track.artwork_url, track.key, radius = 9)
-                Column(Modifier.weight(1f)) {
-                    Text(track.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            if (roomForControls) GlyphButton(MusicIcon.Previous, "Предыдущий трек", onPrevious)
-            PlayButton(state, onToggle, compact = true)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            MiniTrackIdentity(track, onOpen, Modifier.weight(1f), coverSize = 44)
+            PlayButton(state, onToggle, compact = true, neutral = true)
             GlyphButton(MusicIcon.Next, "Следующий трек", onNext, enabled = state.can_next)
-            if (roomForControls) {
-                GlyphButton(MusicIcon.Queue, "Очередь", onQueue)
-                Row(Modifier.padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Glyph(MusicIcon.Volume, Modifier.size(18.dp), TextMuted)
-                    VolumeControl(
-                        state.volume,
-                        onVolume,
-                        Modifier.width(95.dp).semantics { contentDescription = "Громкость" },
-                    )
-                }
-            }
         }
         Box(Modifier.fillMaxWidth().height(2.dp).progressSemantics(progress).background(Border)) {
             Box(Modifier.fillMaxHeight().fillMaxWidth(progress).background(Highlight))
+        }
+    }
+}
+
+@Composable
+private fun MiniTrackIdentity(track: Track, onOpen: () -> Unit, modifier: Modifier, coverSize: Int) {
+    val open by rememberUpdatedState(onOpen)
+    Row(
+        modifier.clip(RoundedCornerShape(6.dp))
+            .pointerInput(Unit) {
+                val threshold = 32.dp.toPx()
+                var dragged = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { dragged = 0f },
+                    onDragEnd = { if (dragged < -threshold) open() },
+                    onVerticalDrag = { _, amount -> dragged += amount },
+                )
+            }
+            .clickable(role = Role.Button, onClickLabel = "Открыть плеер", onClick = onOpen)
+            .padding(vertical = 3.dp, horizontal = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        CoverArt(Modifier.size(coverSize.dp), track.artwork_url, track.key, radius = 5)
+        Column(Modifier.weight(1f)) {
+            Text(track.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(track.artist, color = TextMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -155,10 +180,15 @@ internal fun FullPlayer(
         PlayerDetails(modifier, state, queue, viewModel, catalog, signedIn, onQueue, onLyrics,
             onEqualizer, onAudio, onTimer, timer.active, visualizer, { visualizer = !visualizer }, playbackError ?: catalogError)
     }
-    BoxWithConstraints(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(SelectedPanel, AppBackground)))) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(Brush.verticalGradient(
+        listOf(playerBackdrop(state.track?.key.orEmpty()), AppBackground, AppBackground)))) {
         val sideBySide = maxWidth >= 740.dp
-        val coverSize = minOf(maxWidth - 40.dp, maxHeight * (if (sideBySide) 0.56f else 0.33f), 352.dp)
-            .coerceAtLeast(100.dp)
+        val short = maxHeight < 740.dp
+        val coverSize = minOf(
+            if (sideBySide) (maxWidth - 124.dp) * 0.45f else maxWidth - 48.dp,
+            maxHeight * (if (sideBySide) 0.62f else if (short) 0.36f else 0.45f),
+            if (sideBySide) 436.dp else 380.dp,
+        ).coerceAtLeast(96.dp)
         val track = state.track
         Column(
             Modifier.align(Alignment.TopCenter).widthIn(max = 980.dp).fillMaxWidth()
@@ -167,15 +197,15 @@ internal fun FullPlayer(
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 GlyphButton(MusicIcon.Back, "Закрыть плеер", onClose)
-                Text("Сейчас играет", Modifier.weight(1f), textAlign = TextAlign.Center,
-                    color = TextMuted, style = MaterialTheme.typography.labelLarge)
+                Text("СЕЙЧАС ИГРАЕТ", Modifier.weight(1f), textAlign = TextAlign.Center,
+                    color = TextStrong, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 GlyphButton(MusicIcon.Timer, if (timer.active) "Таймер сна включён" else "Таймер сна",
                     onTimer, active = timer.active)
             }
-            Spacer(Modifier.height(if (sideBySide) 40.dp else 14.dp))
+            Spacer(Modifier.height(if (sideBySide) 44.dp else if (short) 8.dp else 16.dp))
             val cover: @Composable () -> Unit = {
                 Box(Modifier.size(coverSize)) {
-                    CoverArt(Modifier.fillMaxSize(), track?.artwork_url, track?.key.orEmpty(), radius = 24)
+                    CoverArt(Modifier.fillMaxSize(), track?.artwork_url, track?.key.orEmpty(), radius = 9)
                     if (showSpectrum) {
                         val bands by viewModel.spectrum.collectAsState()
                         Spectrum(bands, Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(72.dp).padding(10.dp))
@@ -193,7 +223,7 @@ internal fun FullPlayer(
                 }
             } else {
                 cover()
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(if (short) 10.dp else 20.dp))
                 details(Modifier.fillMaxWidth())
             }
         }
@@ -230,14 +260,13 @@ private fun PlayerDetails(
     var showFavoriteCheck by remember(catalog, track?.key) { mutableStateOf(false) }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (signedIn) Spacer(Modifier.width(48.dp))
-            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.Start) {
                 Text(track?.title ?: "Ничего не играет",
                     style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
                 track?.let {
                     Text(it.artist, Modifier.padding(top = 4.dp), color = TextMuted,
-                        style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.titleMedium,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -274,7 +303,7 @@ private fun PlayerDetails(
         }
         Spacer(Modifier.height(12.dp))
         key(track?.key, state.queue_index) {
-            PositionControl(state) { target -> viewModel.seek(target, track?.key, state.queue_index) }
+            PositionControl(state, onSeek = { target -> viewModel.seek(target, track?.key, state.queue_index) })
         }
         if (state.supportsLongFormSkip) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -283,8 +312,8 @@ private fun PlayerDetails(
             }
         }
         Row(
-            Modifier.padding(top = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            Modifier.fillMaxWidth().padding(top = 10.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             GlyphButton(MusicIcon.Shuffle, if (state.shuffle) "Выключить перемешивание" else "Перемешать",
@@ -388,7 +417,7 @@ private fun Spectrum(bands: List<Float>, modifier: Modifier) {
 }
 
 @Composable
-private fun PositionControl(state: PlayerState, onSeek: (Double) -> Unit) {
+private fun PositionControl(state: PlayerState, onSeek: (Double) -> Unit, inline: Boolean = false) {
     val scope = rememberCoroutineScope()
     var settle by remember { mutableIntStateOf(0) }
     val gate = remember { SeekGate(scope, onSettle = { settle += 1 }) }
@@ -398,26 +427,35 @@ private fun PositionControl(state: PlayerState, onSeek: (Double) -> Unit) {
     val position = if (settle >= 0 && gate.shouldRender(state.position)) {
         state.position.toFloat().takeIf { it.isFinite() } ?: 0f
     } else requested
-    Column(Modifier.fillMaxWidth()) {
-        Slider(
+    val currentTime = formatTime(position.coerceIn(0f, duration).toInt())
+    val totalTime = formatTime(state.duration.takeIf { it.isFinite() && it >= 0 }?.toInt() ?: 0)
+    val slider: @Composable (Modifier) -> Unit = { modifier ->
+        MusicSlider(
             value = position.coerceIn(0f, duration),
-            onValueChange = {
-                gate.preview()
-                requested = it
-            },
+            onValueChange = { gate.preview(); requested = it },
             onValueChangeFinished = {
                 val target = requested.toDouble()
                 if (gate.commitPreviewed(target)) onSeek(target)
             },
             enabled = state.track != null && state.duration.isFinite() && state.duration > 0.0,
             valueRange = 0f..duration,
-            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Позиция трека" },
-            colors = SliderDefaults.colors(activeTrackColor = Highlight, inactiveTrackColor = Border, thumbColor = Highlight),
+            modifier = modifier.semantics { contentDescription = "Позиция трека" },
+            activeColor = if (inline) TextStrong else Highlight,
         )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(formatTime(position.coerceIn(0f, duration).toInt()), color = TextMuted, style = MaterialTheme.typography.labelMedium)
-            Text(formatTime(state.duration.takeIf { it.isFinite() && it >= 0 }?.toInt() ?: 0),
-                color = TextMuted, style = MaterialTheme.typography.labelMedium)
+    }
+    if (inline) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(currentTime, color = TextMuted, style = MaterialTheme.typography.labelMedium)
+            slider(Modifier.weight(1f))
+            Text(totalTime, color = TextMuted, style = MaterialTheme.typography.labelMedium)
+        }
+    } else {
+        Column(Modifier.fillMaxWidth()) {
+            slider(Modifier.fillMaxWidth())
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(currentTime, color = TextMuted, style = MaterialTheme.typography.labelMedium)
+                Text(totalTime, color = TextMuted, style = MaterialTheme.typography.labelMedium)
+            }
         }
     }
 }
@@ -426,7 +464,7 @@ private fun PositionControl(state: PlayerState, onSeek: (Double) -> Unit) {
 @Composable
 private fun VolumeControl(volume: Float, onCommit: (Float) -> Unit, modifier: Modifier) {
     var draft by remember { mutableStateOf<Float?>(null) }
-    Slider(
+    MusicSlider(
         value = draft ?: volume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f,
         onValueChange = { draft = it },
         onValueChangeFinished = { draft?.let(onCommit); draft = null },
@@ -435,7 +473,7 @@ private fun VolumeControl(volume: Float, onCommit: (Float) -> Unit, modifier: Mo
 }
 
 @Composable
-private fun PlayButton(state: PlayerState, onClick: () -> Unit, compact: Boolean = false) {
+private fun PlayButton(state: PlayerState, onClick: () -> Unit, compact: Boolean = false, neutral: Boolean = false) {
     val playing = state.togglePauses
     val label = if (playing) "Пауза" else "Воспроизвести"
     Button(
@@ -444,10 +482,11 @@ private fun PlayButton(state: PlayerState, onClick: () -> Unit, compact: Boolean
         enabled = state.track != null,
         shape = CircleShape,
         contentPadding = PaddingValues(0.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = Highlight, contentColor = MaterialTheme.colorScheme.onPrimary),
+        colors = ButtonDefaults.buttonColors(containerColor = if (neutral) TextStrong else Highlight,
+            contentColor = if (neutral) AppBackground else MaterialTheme.colorScheme.onPrimary),
     ) {
         Glyph(if (playing) MusicIcon.Pause else MusicIcon.Play, Modifier.size(if (compact) 19.dp else 29.dp),
-            MaterialTheme.colorScheme.onPrimary)
+            if (neutral) AppBackground else MaterialTheme.colorScheme.onPrimary)
     }
 }
 
